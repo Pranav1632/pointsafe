@@ -1,0 +1,28 @@
+{
+  "name": "pointsafe",
+  "version": "0.1.0",
+  "description": "Security and live state-inspection toolkit for Virtax VM snapshots (Points): PointDiff + PointScan in air-gapped clones.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "pointsafe": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "pointsafe": "node --import tsx src/cli.ts",
+    "demo:mock": "node --import tsx fixtures/run-mock-demo.ts"
+  },
+  "dependencies": {
+    "virtax": "^0.1.27"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.18",
+    "typescript": "^7.1.2"
+  }
+}

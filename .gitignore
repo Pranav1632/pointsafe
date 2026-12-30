@@ -1,0 +1,8 @@
+node_modules/
+dist/
+reports/
+.virtax-state/
+.env
+.env.*
+*.log
+cluster.toml

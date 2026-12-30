@@ -1,0 +1,46 @@
+export type Severity = "low" | "medium" | "high" | "critical";
+export type OutputFormat = "text" | "json" | "markdown" | "html" | "sarif";
+
+export const SEVERITY_RANK: Readonly<Record<Severity, number>> = {
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
+export interface PointSafeConfig {
+  readonly scanPaths: readonly string[];
+  readonly maxFileBytes: number;
+  readonly maxFiles: number;
+  readonly execTimeoutSeconds: number;
+  readonly ignoreGlobs: readonly string[];
+  readonly failOn?: Severity;
+  readonly failOnNewPort: boolean;
+  readonly failOnNewSuid: boolean;
+  readonly keep: boolean;
+  readonly inspectNetworkName: string;
+}
+
+export const DEFAULT_CONFIG: PointSafeConfig = {
+  scanPaths: ["/etc", "/app", "/opt", "/usr/local", "/root", "/home"],
+  maxFileBytes: 128 * 1024,
+  maxFiles: 2500,
+  execTimeoutSeconds: 60,
+  ignoreGlobs: [
+    "/proc/*",
+    "/sys/*",
+    "/dev/*",
+    "*/node_modules/*",
+    "*/.git/objects/*",
+    "/var/cache/*",
+    "/tmp/*",
+  ],
+  failOnNewPort: false,
+  failOnNewSuid: false,
+  keep: false,
+  inspectNetworkName: "pointsafe-airgap",
+};
+
+export function meetsSeverity(actual: Severity, threshold: Severity): boolean {
+  return SEVERITY_RANK[actual] >= SEVERITY_RANK[threshold];
+}
