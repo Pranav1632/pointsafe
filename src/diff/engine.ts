@@ -5,7 +5,7 @@ import type {
   PackageEntry,
   ProcessEntry,
 } from "../collector/types.js";
-import { redactText } from "../scan/redact.js";
+import { sanitizeBlock, sanitizeInline, sanitizeLine } from "../scan/redact.js";
 
 export interface ModifiedFile {
   readonly path: string;
@@ -68,32 +68,188 @@ export interface PointDiffResult {
   };
 }
 
-/** Small deterministic line-based diff for modified non-secret config files (redacted). */
-function simpleUnifiedDiff(path: string, before: string, after: string): string {
-  const a = before.split(/\r?\n/);
-  const b = after.split(/\r?\n/);
-  const out: string[] = [`--- a${path}`, `+++ b${path}`];
-  const max = Math.max(a.length, b.length);
-  let shown = 0;
-  for (let i = 0; i < max && shown < 40; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === right) continue;
-    if (left !== undefined) {
-      out.push(`- ${i + 1}: ${redactText(left)}`);
-      shown++;
-    }
-    if (right !== undefined) {
-      out.push(`+ ${i + 1}: ${redactText(right)}`);
-      shown++;
+type DiffOp = { readonly kind: "equal" | "delete" | "insert"; readonly line: string };
+
+const MAX_DIFF_LCS_CELLS = 4_000_000;
+const MAX_DIFF_OUTPUT_LINES = 200;
+const DIFF_CONTEXT = 3;
+
+function lcsOps(a: readonly string[], b: readonly string[]): DiffOp[] {
+  const n = a.length;
+  const m = b.length;
+  if (n === 0) return b.map((line) => ({ kind: "insert", line }));
+  if (m === 0) return a.map((line) => ({ kind: "delete", line }));
+
+  // Classic LCS DP over the trimmed middle section. Bounded by MAX_DIFF_LCS_CELLS caller-side.
+  const dp: Uint32Array[] = new Array(n + 1);
+  for (let i = 0; i <= n; i++) dp[i] = new Uint32Array(m + 1);
+  for (let i = n - 1; i >= 0; i--) {
+    const row = dp[i]!;
+    const next = dp[i + 1]!;
+    for (let j = m - 1; j >= 0; j--) {
+      if (a[i] === b[j]) row[j] = next[j + 1]! + 1;
+      else row[j] = Math.max(next[j]!, row[j + 1]!);
     }
   }
-  if (shown >= 40) out.push("... (diff truncated)");
+
+  const ops: DiffOp[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      ops.push({ kind: "equal", line: a[i]! });
+      i++;
+      j++;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      ops.push({ kind: "delete", line: a[i]! });
+      i++;
+    } else {
+      ops.push({ kind: "insert", line: b[j]! });
+      j++;
+    }
+  }
+  while (i < n) ops.push({ kind: "delete", line: a[i++]! });
+  while (j < m) ops.push({ kind: "insert", line: b[j++]! });
+  return ops;
+}
+
+function computeOps(a: readonly string[], b: readonly string[]): DiffOp[] {
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const ops: DiffOp[] = [];
+  for (let i = 0; i < prefix; i++) ops.push({ kind: "equal", line: a[i]! });
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+  if (aMid.length * bMid.length <= MAX_DIFF_LCS_CELLS) {
+    ops.push(...lcsOps(aMid, bMid));
+  } else {
+    // Pathological huge replacement: still accurate, just not minimal.
+    for (const line of aMid) ops.push({ kind: "delete", line });
+    for (const line of bMid) ops.push({ kind: "insert", line });
+  }
+  for (let i = a.length - suffix; i < a.length; i++) ops.push({ kind: "equal", line: a[i]! });
+  return ops;
+}
+
+/**
+ * Produces a proper context unified diff (LCS-based, bounded output) for modified config
+ * previews. Every emitted line is control-stripped and secret-redacted before inclusion.
+ */
+export function unifiedDiff(path: string, before: string, after: string): string {
+  const a = before.split(/\r?\n/);
+  const b = after.split(/\r?\n/);
+  const ops = computeOps(a, b);
+  const safePath = sanitizeInline(path);
+  const header = [`--- a${safePath}`, `+++ b${safePath}`];
+
+  interface IndexedOp extends DiffOp {
+    readonly oldPos: number;
+    readonly newPos: number;
+  }
+  const indexed: IndexedOp[] = [];
+  let oldPos = 0;
+  let newPos = 0;
+  for (const op of ops) {
+    indexed.push({ ...op, oldPos, newPos });
+    if (op.kind === "equal") {
+      oldPos++;
+      newPos++;
+    } else if (op.kind === "delete") {
+      oldPos++;
+    } else {
+      newPos++;
+    }
+  }
+
+  const changed: number[] = [];
+  for (let i = 0; i < indexed.length; i++) {
+    if (indexed[i]!.kind !== "equal") changed.push(i);
+  }
+  if (changed.length === 0) return header.join("\n");
+
+  const out: string[] = [...header];
+  let bodyLines = 0;
+  let truncated = false;
+  let c = 0;
+  while (c < changed.length) {
+    if (bodyLines >= MAX_DIFF_OUTPUT_LINES) {
+      truncated = true;
+      break;
+    }
+    const start = Math.max(0, changed[c]! - DIFF_CONTEXT);
+    let end = Math.min(indexed.length - 1, changed[c]! + DIFF_CONTEXT);
+    let next = c + 1;
+    while (next < changed.length && changed[next]! - DIFF_CONTEXT <= end + 1) {
+      end = Math.min(indexed.length - 1, changed[next]! + DIFF_CONTEXT);
+      next++;
+    }
+
+    const slice = indexed.slice(start, end + 1);
+    const first = slice[0]!;
+    const hunkLines: string[] = [];
+    let emittedOld = 0;
+    let emittedNew = 0;
+    let cut = false;
+    for (const op of slice) {
+      if (bodyLines >= MAX_DIFF_OUTPUT_LINES) {
+        truncated = true;
+        cut = true;
+        break;
+      }
+      const prefix = op.kind === "equal" ? " " : op.kind === "delete" ? "-" : "+";
+      hunkLines.push(`${prefix}${sanitizeLine(op.line)}`);
+      bodyLines++;
+      if (op.kind !== "insert") emittedOld++;
+      if (op.kind !== "delete") emittedNew++;
+    }
+    // Keep hunk header counts accurate for the lines actually emitted (important when truncated).
+    const oldStart = emittedOld === 0 ? first.oldPos : first.oldPos + 1;
+    const newStart = emittedNew === 0 ? first.newPos : first.newPos + 1;
+    out.push(`@@ -${oldStart},${emittedOld} +${newStart},${emittedNew} @@`, ...hunkLines);
+    if (cut) break;
+    c = next;
+  }
+  if (truncated) out.push("... (diff truncated)");
   return out.join("\n");
 }
 
+function sanitizeFileEntry(f: FileEntry): FileEntry {
+  // Deliberately never copies textPreview into PointDiff output.
+  return {
+    path: sanitizeInline(f.path),
+    size: f.size,
+    mode: sanitizeInline(f.mode),
+    sha256: sanitizeInline(f.sha256),
+  };
+}
+
+function sanitizePackage(p: PackageEntry): PackageEntry {
+  return { manager: p.manager, name: sanitizeInline(p.name), version: sanitizeInline(p.version) };
+}
+
 function sanitizeProcess(p: ProcessEntry): ProcessEntry {
-  return { ...p, cmdline: redactText(p.cmdline) };
+  const exe = p.exe !== undefined ? sanitizeInline(p.exe) : undefined;
+  return {
+    pid: p.pid,
+    name: sanitizeInline(p.name),
+    uid: sanitizeInline(p.uid),
+    rssKb: p.rssKb,
+    cmdline: sanitizeInline(p.cmdline),
+    ...(exe ? { exe } : {}),
+  };
+}
+
+function sanitizePort(p: ListeningPort): ListeningPort {
+  return { protocol: p.protocol, address: sanitizeInline(p.address), port: p.port };
 }
 
 function portKey(p: ListeningPort): string {
@@ -132,7 +288,7 @@ export function diffPoints(baseline: CollectedState, target: CollectedState): Po
   for (const [path, f] of tgtFiles) {
     const prev = baseFiles.get(path);
     if (!prev) {
-      filesAdded.push(f);
+      filesAdded.push(sanitizeFileEntry(f));
     } else if (prev.sha256 !== f.sha256 || prev.mode !== f.mode || prev.size !== f.size) {
       // Ignore Virtax's automatic per-clone hostname rewrite in /etc/hostname and /etc/hosts
       // while still flagging any real changes to either file.
@@ -144,24 +300,24 @@ export function diffPoints(baseline: CollectedState, target: CollectedState): Po
       ) {
         continue;
       }
-      const unifiedDiff =
+      const diff =
         prev.textPreview !== undefined && f.textPreview !== undefined && prev.textPreview !== f.textPreview
-          ? simpleUnifiedDiff(path, prev.textPreview, f.textPreview)
+          ? unifiedDiff(path, prev.textPreview, f.textPreview)
           : undefined;
       filesModified.push({
-        path,
-        beforeSha256: prev.sha256,
-        afterSha256: f.sha256,
+        path: sanitizeInline(path),
+        beforeSha256: sanitizeInline(prev.sha256),
+        afterSha256: sanitizeInline(f.sha256),
         beforeSize: prev.size,
         afterSize: f.size,
-        beforeMode: prev.mode,
-        afterMode: f.mode,
-        ...(unifiedDiff ? { unifiedDiff } : {}),
+        beforeMode: sanitizeInline(prev.mode),
+        afterMode: sanitizeInline(f.mode),
+        ...(diff ? { unifiedDiff: sanitizeBlock(diff) } : {}),
       });
     }
   }
   for (const [path, f] of baseFiles) {
-    if (!tgtFiles.has(path)) filesRemoved.push(f);
+    if (!tgtFiles.has(path)) filesRemoved.push(sanitizeFileEntry(f));
   }
 
   // Packages
@@ -174,18 +330,18 @@ export function diffPoints(baseline: CollectedState, target: CollectedState): Po
   for (const [k, p] of tgtPkgs) {
     const prev = basePkgs.get(k);
     if (!prev) {
-      pkgsAdded.push(p);
+      pkgsAdded.push(sanitizePackage(p));
     } else if (prev.version !== p.version) {
       pkgsUpgraded.push({
-        name: p.name,
+        name: sanitizeInline(p.name),
         manager: p.manager,
-        beforeVersion: prev.version,
-        afterVersion: p.version,
+        ...(prev.version ? { beforeVersion: sanitizeInline(prev.version) } : {}),
+        ...(p.version ? { afterVersion: sanitizeInline(p.version) } : {}),
       });
     }
   }
   for (const [k, p] of basePkgs) {
-    if (!tgtPkgs.has(k)) pkgsRemoved.push(p);
+    if (!tgtPkgs.has(k)) pkgsRemoved.push(sanitizePackage(p));
   }
 
   // Processes (redact cmdline before exposing in diff results)
@@ -201,25 +357,29 @@ export function diffPoints(baseline: CollectedState, target: CollectedState): Po
   // Listening ports
   const basePorts = new Map(baseline.listeningPorts.map((p) => [portKey(p), p]));
   const tgtPorts = new Map(target.listeningPorts.map((p) => [portKey(p), p]));
-  const portsAdded = [...tgtPorts.entries()].filter(([k]) => !basePorts.has(k)).map(([, p]) => p);
-  const portsRemoved = [...basePorts.entries()].filter(([k]) => !tgtPorts.has(k)).map(([, p]) => p);
+  const portsAdded = [...tgtPorts.entries()]
+    .filter(([k]) => !basePorts.has(k))
+    .map(([, p]) => sanitizePort(p));
+  const portsRemoved = [...basePorts.entries()]
+    .filter(([k]) => !tgtPorts.has(k))
+    .map(([, p]) => sanitizePort(p));
 
   // SUID & Cron
   const baseSuid = new Set(baseline.suidFiles);
   const tgtSuid = new Set(target.suidFiles);
-  const suidAdded = [...tgtSuid].filter((s) => !baseSuid.has(s)).sort();
-  const suidRemoved = [...baseSuid].filter((s) => !tgtSuid.has(s)).sort();
+  const suidAdded = [...tgtSuid].filter((s) => !baseSuid.has(s)).map(sanitizeInline).sort();
+  const suidRemoved = [...baseSuid].filter((s) => !tgtSuid.has(s)).map(sanitizeInline).sort();
 
   const baseCron = new Set(baseline.cronFiles);
   const tgtCron = new Set(target.cronFiles);
-  const cronAdded = [...tgtCron].filter((c) => !baseCron.has(c)).sort();
-  const cronRemoved = [...baseCron].filter((c) => !tgtCron.has(c)).sort();
+  const cronAdded = [...tgtCron].filter((c) => !baseCron.has(c)).map(sanitizeInline).sort();
+  const cronRemoved = [...baseCron].filter((c) => !tgtCron.has(c)).map(sanitizeInline).sort();
 
   // Env keys
   const baseEnv = allEnvKeys(baseline);
   const tgtEnv = allEnvKeys(target);
-  const envAdded = [...tgtEnv].filter((k) => !baseEnv.has(k)).sort();
-  const envRemoved = [...baseEnv].filter((k) => !tgtEnv.has(k)).sort();
+  const envAdded = [...tgtEnv].filter((k) => !baseEnv.has(k)).map(sanitizeInline).sort();
+  const envRemoved = [...baseEnv].filter((k) => !tgtEnv.has(k)).map(sanitizeInline).sort();
 
   const authorizedKeysDelta = target.authorizedKeysCount - baseline.authorizedKeysCount;
   const totalChanges =
@@ -248,8 +408,8 @@ export function diffPoints(baseline: CollectedState, target: CollectedState): Po
   if (cronAdded.length > 0) reasons.push(`${cronAdded.length} new cron file(s)`);
 
   return {
-    baselinePointId: baseline.pointId,
-    targetPointId: target.pointId,
+    baselinePointId: sanitizeInline(baseline.pointId),
+    targetPointId: sanitizeInline(target.pointId),
     osChanged: baseline.os !== target.os,
     kernelChanged: baseline.kernel !== target.kernel,
     files: { added: filesAdded, removed: filesRemoved, modified: filesModified },

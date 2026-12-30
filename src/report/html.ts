@@ -1,12 +1,23 @@
+import { sanitizeBlock, sanitizeInline } from "../scan/redact.js";
 import type { PointSafeReport } from "./model.js";
 
-function esc(value: unknown): string {
-  return String(value ?? "")
+function htmlEscape(text: string): string {
+  return text
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+/** HTML-escapes an inline value after control-char stripping and secret redaction. */
+function esc(value: unknown): string {
+  return htmlEscape(sanitizeInline(value));
+}
+
+/** HTML-escapes a multi-line block (redacted unified diffs) preserving newlines. */
+function escBlock(value: unknown): string {
+  return htmlEscape(sanitizeBlock(String(value ?? "")));
 }
 
 /**
@@ -77,7 +88,7 @@ export function renderHtml(report: PointSafeReport): string {
               .filter((m) => m.unifiedDiff)
               .map(
                 (m) =>
-                  `<div class="diff-block"><div class="diff-path">${esc(m.path)}</div><pre>${esc(m.unifiedDiff)}</pre></div>`,
+                  `<div class="diff-block"><div class="diff-path">${esc(m.path)}</div><pre>${escBlock(m.unifiedDiff)}</pre></div>`,
               )
               .join("")}`
           : ""

@@ -156,8 +156,10 @@ describe("PointSafe end-to-end (virtax/testing wire-level fake)", () => {
   });
 
   it("cleans up ephemeral clone & copied disks even when collector execution fails", async () => {
+    const commands: string[][] = [];
     const fake = await control({
       exec: (exec) => {
+        commands.push([...exec.command]);
         if (exec.command[0] === "rm") return { code: 0 };
         return { code: 127, errors: "simulated guest collector failure" };
       },
@@ -180,6 +182,10 @@ describe("PointSafe end-to-end (virtax/testing wire-level fake)", () => {
 
       assert.equal((await client.machine.list()).length, machinesBefore, "Leaked clone VM after failure!");
       assert.equal((await client.disk.list()).length, disksBefore, "Leaked copied disk after failure!");
+      assert.ok(
+        commands.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === "/tmp/.pointsafe-collect.sh"),
+        "collector finally block must remove the uploaded script after exec failure",
+      );
     } finally {
       await client.close();
       await fake.close();

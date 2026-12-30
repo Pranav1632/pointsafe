@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { Client, Device, DiskId, Machine, Network, OciMachine, OciPoint, Point } from "virtax";
+import { sanitizeInline } from "../scan/redact.js";
 import { POINTSAFE_LABEL_KEY } from "./network.js";
+
+const RUN_LABEL_KEY = "pointsafe/run";
 
 export interface AirGapCheck {
   readonly egressConfiguredFalse: boolean;
@@ -13,6 +16,8 @@ export interface EphemeralClone {
   readonly point: OciPoint;
   readonly machine: OciMachine;
   readonly copiedDiskIds: readonly DiskId[];
+  /** Run id used on every clone/disk label, so leftover resources can be swept by label. */
+  readonly runId: string;
   readonly bootDurationMs: number;
   readonly airGap: AirGapCheck;
 }
@@ -24,6 +29,12 @@ export interface CleanupResult {
   readonly error?: string;
 }
 
+export interface SweepResult {
+  readonly machinesRemoved: number;
+  readonly disksRemoved: number;
+  readonly errors: readonly string[];
+}
+
 function shortRunId(): string {
   return randomBytes(4).toString("hex");
 }
@@ -32,10 +43,76 @@ function isOciPoint(point: Point): point is OciPoint {
   return point.kind === "oci";
 }
 
+function failureCode(err: unknown): string | undefined {
+  if (err && typeof err === "object" && "failure" in err) {
+    const failure = (err as { failure?: { code?: unknown } }).failure;
+    if (failure && typeof failure.code === "string") return failure.code;
+  }
+  return undefined;
+}
+
+function errorText(err: unknown): string {
+  return sanitizeInline(err instanceof Error ? err.message : String(err));
+}
+
+/** Returns true when the machine is gone, false when it still exists, undefined when unknown. */
+async function isMachineGone(client: Client, machine: Machine): Promise<boolean | undefined> {
+  try {
+    await client.machine.get(machine);
+    return false;
+  } catch (err) {
+    if (failureCode(err) === "no-such-machine") return true;
+    return undefined;
+  }
+}
+
+/**
+ * Best-effort sweep of every resource labeled with a PointSafe run id. Used when
+ * `machine.create` fails or is aborted after the cluster may already have created the
+ * machine or a disk whose response never reached us.
+ */
+export async function sweepRunResources(client: Client, runId: string): Promise<SweepResult> {
+  const errors: string[] = [];
+  let machinesRemoved = 0;
+  let disksRemoved = 0;
+  const labels = { [RUN_LABEL_KEY]: runId };
+
+  try {
+    const machines = await client.machine.list({ labels });
+    for (const m of machines) {
+      const result = await cleanupClone(client, m, []);
+      if (result.machineRemoved) machinesRemoved++;
+      disksRemoved += result.disksRemoved;
+      if (!result.machineRemoved) errors.push(`machine ${m.id} was not removed`);
+    }
+  } catch (err) {
+    errors.push(`list machines: ${errorText(err)}`);
+  }
+
+  try {
+    const disks = await client.disk.list({ labels });
+    for (const d of disks) {
+      try {
+        await client.disk.remove(d.id);
+        disksRemoved++;
+      } catch (err) {
+        if (failureCode(err) !== "no-such-disk") {
+          errors.push(`disk ${d.id}: ${errorText(err)}`);
+        }
+      }
+    }
+  } catch (err) {
+    errors.push(`list disks: ${errorText(err)}`);
+  }
+
+  return { machinesRemoved, disksRemoved, errors };
+}
+
 /**
  * Boots an ephemeral, strictly air-gapped (`egress: false`) clone of an OCI Virtax Point.
  * Follows Virtax's safe cloning sequence: waitForReady(point) -> disk.copy(boot + data) -> create_from_point.
- * Source Point and its frozen disks are never mutated.
+ * Source Point and its frozen disks are never mutated. Any partially-created machine or copied
+ * disk is cleaned up on failure, abort (SIGINT/SIGTERM), `calledOff`, or `overtaken`.
  */
 export async function bootAirGappedClone(
   client: Client,
@@ -45,7 +122,7 @@ export async function bootAirGappedClone(
 ): Promise<EphemeralClone> {
   const started = performance.now();
   const fetched = typeof pointRef === "string" ? await client.point.get(pointRef as never) : pointRef;
-  const ready = await client.waitForReady(fetched, { signal: options.signal });
+  const ready = await client.waitForReady(fetched, { ...(options.signal ? { signal: options.signal } : {}) });
 
   if (!isOciPoint(ready)) {
     throw new Error(`Point ${ready.id} is kind "${ready.kind}". PointSafe v0.1 currently inspects OCI microVM Points only.`);
@@ -60,15 +137,26 @@ export async function bootAirGappedClone(
   const copiedDiskIds: DiskId[] = [];
   const devices: Device[] = [];
   let machine: OciMachine | undefined;
+  let cleanedUp = false;
+
+  const cleanupRun = async () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (machine) {
+      await cleanupAndSweep(client, machine, copiedDiskIds, runId).catch(() => {});
+    } else {
+      await sweepRunResources(client, runId).catch(() => {});
+    }
+  };
 
   try {
     const bootDisk = await client.disk.copy(
       bootDiskId,
       {
         name: `pointsafe-boot-${runId}`,
-        labels: { [POINTSAFE_LABEL_KEY]: "ephemeral-disk", "pointsafe/run": runId },
+        labels: { [POINTSAFE_LABEL_KEY]: "ephemeral-disk", [RUN_LABEL_KEY]: runId },
       },
-      { wait: true, signal: options.signal },
+      { wait: true, ...(options.signal ? { signal: options.signal } : {}) },
     );
     copiedDiskIds.push(bootDisk.id);
 
@@ -81,9 +169,9 @@ export async function bootAirGappedClone(
           srcDisk,
           {
             name: `pointsafe-${dev.name}-${runId}`,
-            labels: { [POINTSAFE_LABEL_KEY]: "ephemeral-disk", "pointsafe/run": runId },
+            labels: { [POINTSAFE_LABEL_KEY]: "ephemeral-disk", [RUN_LABEL_KEY]: runId },
           },
-          { wait: true, signal: options.signal },
+          { wait: true, ...(options.signal ? { signal: options.signal } : {}) },
         );
         copiedDiskIds.push(copied.id);
         devices.push(
@@ -98,7 +186,7 @@ export async function bootAirGappedClone(
 
     // Match the Point's exact network device names (Virtax requires device alignment with the Point)
     // and place every net device onto the isolated inspection network with `egress: false`.
-    let netCount = 0;
+    // Also works for zero or multiple net devices and extra block disks.
     for (const dev of ready.shape.devices) {
       if (dev.kind === "net") {
         devices.push(
@@ -108,13 +196,10 @@ export async function bootAirGappedClone(
             egress: false,
           }),
         );
-        netCount++;
       }
     }
-    // Note: if the Point had no net devices, it is inherently offline.
-    void netCount;
 
-    const from = await client.image.point(ready, { disk: bootDisk, signal: options.signal });
+    const from = await client.image.point(ready, { disk: bootDisk, ...(options.signal ? { signal: options.signal } : {}) });
     const created = await client.machine.create(
       {
         name: `pointsafe-${options.label ?? "inspect"}-${runId}`,
@@ -123,15 +208,23 @@ export async function bootAirGappedClone(
         labels: {
           [POINTSAFE_LABEL_KEY]: "ephemeral-clone",
           "pointsafe/source-point": ready.id,
-          "pointsafe/run": runId,
+          [RUN_LABEL_KEY]: runId,
         },
       },
-      { wait: true, signal: options.signal },
+      { wait: true, ...(options.signal ? { signal: options.signal } : {}) },
     );
 
     if (!("arrived" in created)) {
+      const stuck = "calledOff" in created ? created.calledOff : created.overtaken;
       const reason = "calledOff" in created ? `${created.doing}: ${created.why}` : "overtaken before running";
-      throw new Error(`Failed to boot air-gapped clone of ${ready.id}: ${reason}`);
+      // The cluster may already have created the machine (and its disks) even though the boot
+      // did not arrive. Remove that machine and every run-labeled disk before reporting failure.
+      cleanedUp = true;
+      const cleaned = await cleanupAndSweep(client, stuck, copiedDiskIds, runId);
+      const incomplete = !cleaned.machineRemoved || cleaned.disksLeft.length > 0;
+      throw new Error(
+        `Failed to boot air-gapped clone of ${sanitizeInline(ready.id)}: ${reason}${incomplete ? " (cleanup incomplete)" : ""}`,
+      );
     }
 
     machine = created.arrived as OciMachine;
@@ -141,6 +234,7 @@ export async function bootAirGappedClone(
       point: ready,
       machine,
       copiedDiskIds,
+      runId,
       bootDurationMs,
       airGap: {
         egressConfiguredFalse: true,
@@ -148,14 +242,7 @@ export async function bootAirGappedClone(
       },
     };
   } catch (err) {
-    // Best-effort cleanup of any resources created before the failure.
-    if (machine) {
-      await cleanupClone(client, machine, copiedDiskIds);
-    } else {
-      for (const diskId of copiedDiskIds) {
-        await client.disk.remove(diskId).catch(() => {});
-      }
-    }
+    await cleanupRun();
     throw err;
   }
 }
@@ -163,6 +250,10 @@ export async function bootAirGappedClone(
 /**
  * Stops and removes an ephemeral inspection clone along with all of its copied disks.
  * Leaves the original source Point completely untouched.
+ *
+ * Handles the SDK's `disks-not-said` failure (machine removed, disks left), machines that are
+ * already gone, and partial failures where a tracked copied disk must still be removed
+ * explicitly. Never throws: the caller always learns what was actually cleaned up.
  */
 export async function cleanupClone(
   client: Client,
@@ -171,39 +262,134 @@ export async function cleanupClone(
 ): Promise<CleanupResult> {
   let machineRemoved = false;
   let disksRemoved = 0;
-  const disksLeft: DiskId[] = [];
-  let error: string | undefined;
+  const disksLeft = new Set<DiskId>();
+  const removedDisks = new Set<DiskId>();
+  const errors: string[] = [];
 
   try {
-    try {
-      await client.machine.stop(machine, { force: true, wait: true });
-    } catch {
-      // May already be stopped; proceed to removal attempt.
-    }
+    await client.machine.stop(machine, { force: true, wait: true });
+  } catch {
+    // May already be stopped or removed; proceed to removal attempt.
+  }
 
+  let leftFromRemove: readonly DiskId[] = [];
+  try {
     const removed = await client.machine.remove(machine, { disks: "all" });
     machineRemoved = true;
-    disksRemoved = removed.disks.length;
-    disksLeft.push(...removed.left);
-
-    // Double-check any copied disks we tracked explicitly in case remove({ disks: "all" }) missed one.
-    const removedSet = new Set<string>(removed.disks);
-    for (const id of copiedDiskIds) {
-      if (removedSet.has(id)) continue;
-      if (disksLeft.includes(id)) {
+    leftFromRemove = removed.left;
+    for (const id of removed.disks) {
+      removedDisks.add(id);
+      disksRemoved++;
+    }
+    for (const id of removed.left) disksLeft.add(id);
+  } catch (err) {
+    const code = failureCode(err);
+    if (code === "disks-not-said") {
+      // Virtax SDK removes the machine first, then throws disks-not-said when the control
+      // answer named no disks. Verify (best-effort) and clean tracked disks explicitly below.
+      const gone = await isMachineGone(client, machine);
+      if (gone === false) {
         try {
-          await client.disk.remove(id);
-          disksRemoved++;
-          const idx = disksLeft.indexOf(id);
-          if (idx >= 0) disksLeft.splice(idx, 1);
-        } catch {
-          // Leave in disksLeft for visibility.
+          await client.machine.remove(machine);
+          machineRemoved = true;
+        } catch (fallbackErr) {
+          const fallbackCode = failureCode(fallbackErr);
+          if (fallbackCode === "no-such-machine") machineRemoved = true;
+          else errors.push(errorText(fallbackErr));
+        }
+      } else {
+        // gone === true, or unknown (an unreadable control still follows the SDK contract).
+        machineRemoved = true;
+      }
+    } else if (code === "no-such-machine") {
+      machineRemoved = true;
+    } else {
+      errors.push(errorText(err));
+      // Try a plain remove (without deleting disks) so tracked disk cleanup can still succeed.
+      try {
+        await client.machine.remove(machine);
+        machineRemoved = true;
+      } catch (fallbackErr) {
+        const fallbackCode = failureCode(fallbackErr);
+        if (fallbackCode === "no-such-machine" || fallbackCode === "disks-not-said") {
+          machineRemoved = true;
+        } else {
+          const gone = await isMachineGone(client, machine);
+          if (gone === true) machineRemoved = true;
+          else errors.push(errorText(fallbackErr));
         }
       }
     }
-  } catch (err) {
-    error = err instanceof Error ? err.message : String(err);
   }
 
-  return { machineRemoved, disksRemoved, disksLeft, ...(error ? { error } : {}) };
+  // Clean every disk we copied plus any disk the control said was left behind, even if it was
+  // not in our tracked list (defends against partial SDK `disks: "all"` failures).
+  const cleanupCandidates = new Set<DiskId>([...copiedDiskIds, ...leftFromRemove]);
+  for (const id of cleanupCandidates) {
+    if (removedDisks.has(id)) {
+      disksLeft.delete(id);
+      continue;
+    }
+    try {
+      await client.disk.remove(id);
+      removedDisks.add(id);
+      disksRemoved++;
+      disksLeft.delete(id);
+    } catch (err) {
+      const code = failureCode(err);
+      if (code === "no-such-disk") {
+        disksLeft.delete(id);
+      } else {
+        disksLeft.add(id);
+        if (machineRemoved) errors.push(`disk ${id}: ${errorText(err)}`);
+      }
+    }
+  }
+
+  const leftover = !machineRemoved || disksLeft.size > 0;
+  return {
+    machineRemoved,
+    disksRemoved,
+    disksLeft: [...disksLeft],
+    ...(errors.length > 0 && leftover ? { error: [...new Set(errors)].join("; ") } : {}),
+  };
+}
+
+/**
+ * Cleanup with a label-based sweep retry when the first pass could not remove the machine or
+ * every disk (for example a partial SDK failure or a control answer that omitted disks).
+ */
+async function cleanupAndSweep(
+  client: Client,
+  machine: Machine,
+  copiedDiskIds: readonly DiskId[],
+  runId: string,
+): Promise<CleanupResult> {
+  const first = await cleanupClone(client, machine, copiedDiskIds);
+  if (first.machineRemoved && first.disksLeft.length === 0) return first;
+
+  let swept: SweepResult;
+  try {
+    swept = await sweepRunResources(client, runId);
+  } catch (err) {
+    swept = { machinesRemoved: 0, disksRemoved: 0, errors: [errorText(err)] };
+  }
+  // A second pass reconciles local state (no-such-machine / no-such-disk become clean).
+  const second = await cleanupClone(client, machine, copiedDiskIds);
+  const errors = [...swept.errors, ...(second.error ? [second.error] : [])];
+  const leftover = !second.machineRemoved || second.disksLeft.length > 0;
+  return {
+    machineRemoved: second.machineRemoved,
+    disksRemoved: first.disksRemoved + swept.disksRemoved + second.disksRemoved,
+    disksLeft: second.disksLeft,
+    ...(leftover && errors.length > 0 ? { error: [...new Set(errors)].join("; ") } : {}),
+  };
+}
+
+/** Cleanup helper for an already-booted clone, with sweep retry on partial failure. */
+export async function cleanupCloneWithSweep(
+  client: Client,
+  clone: Pick<EphemeralClone, "machine" | "copiedDiskIds" | "runId">,
+): Promise<CleanupResult> {
+  return cleanupAndSweep(client, clone.machine, clone.copiedDiskIds, clone.runId);
 }

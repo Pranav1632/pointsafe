@@ -68,4 +68,112 @@ describe("PointScan engine", () => {
     assert.ok(!result.findings.some((f) => f.location === "file:/app/.env" && f.ruleId === "env-secret-assignment"));
     assert.ok(result.counts.critical >= 3);
   });
+
+  it("separates OpenAI/Anthropic keys, dedups generic assignments, and catches quoted space values", () => {
+    const openai = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx1234";
+    const anthropic = "sk-ant-AbCdEfGhIjKlMnOpQrStUvWx1234";
+    const quoted = "c0rrect horse battery staple 42";
+    const candidates: RawSecretCandidate[] = [
+      {
+        source: "file",
+        location: "file:/app/.env",
+        content: [
+          `OPENAI_API_KEY=${openai}`,
+          `ANTHROPIC_API_KEY=${anthropic}`,
+          `DB_PASSWORD="${quoted}"`,
+          "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+          "SOME_TOKEN=changeme_please_1234",
+        ].join("\n"),
+      },
+      {
+        source: "proc-environ",
+        location: "proc:pid=7(worker)/environ:DB_PASSWORD",
+        keyName: "DB_PASSWORD",
+        content: `DB_PASSWORD="${quoted}"`,
+      },
+    ];
+
+    const result = scanPointState(baseState(), candidates);
+    const serialized = JSON.stringify(result);
+
+    for (const secret of [openai, anthropic, quoted]) {
+      assert.ok(!serialized.includes(secret), `Raw secret leaked into scan result: ${secret}`);
+    }
+
+    assert.equal(result.findings.filter((f) => f.ruleId === "openai-api-key").length, 1);
+    assert.equal(result.findings.filter((f) => f.ruleId === "anthropic-api-key").length, 1);
+    assert.equal(
+      result.findings.filter((f) => f.ruleId === "env-secret-assignment" && f.source === "file").length,
+      1,
+      "generic assignment should not duplicate specific key findings",
+    );
+    const fileGeneric = result.findings.find(
+      (f) => f.ruleId === "env-secret-assignment" && f.source === "file",
+    );
+    assert.equal(fileGeneric?.line, 3);
+    assert.ok(fileGeneric?.redactedPreview.includes("****"));
+    assert.ok(
+      result.findings.some(
+        (f) => f.ruleId === "env-secret-assignment" && f.source === "proc-environ" && f.severity === "high",
+      ),
+    );
+    assert.ok(!result.findings.some((f) => f.location.includes("AKIAIOSFODNN7EXAMPLE")));
+    assert.ok(!result.findings.some((f) => f.redactedPreview.includes("AKIAIOSFODNN7EXAMPLE")));
+  });
+
+  it("detects PGP and ENCRYPTED PEM headers and dedups repeats per line while keeping distinct lines", () => {
+    const token = "ghp_REPEATCANARY7x9K2mP4qR6sT8uV0wY1z";
+    const pgpBody = "lQOYBPgpSecretBodyMaterial9876543210";
+    const candidates: RawSecretCandidate[] = [
+      {
+        source: "file",
+        location: "file:/root/pgp.asc",
+        content: `-----BEGIN PGP PRIVATE KEY BLOCK-----\n${pgpBody}\n-----END PGP PRIVATE KEY BLOCK-----`,
+      },
+      {
+        source: "file",
+        location: "file:/etc/other.pem",
+        content: "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIEEncryptedBody\n-----END ENCRYPTED PRIVATE KEY-----",
+      },
+      {
+        source: "file",
+        location: "file:/app/.env",
+        content: `${token} ${token}\n${token}`,
+      },
+    ];
+
+    const result = scanPointState(baseState(), candidates);
+    const serialized = JSON.stringify(result);
+    assert.ok(!serialized.includes(pgpBody));
+    assert.ok(!serialized.includes(token));
+    assert.ok(!serialized.includes("MIIEEncryptedBody"));
+    assert.ok(!serialized.includes("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
+
+    const pemFindings = result.findings.filter((f) => f.ruleId === "private-key-pem");
+    assert.equal(pemFindings.length, 2);
+    assert.ok(pemFindings.every((f) => f.redactedPreview === "-----BEGIN **** PRIVATE KEY-----"));
+
+    const ghFindings = result.findings.filter((f) => f.ruleId === "github-pat");
+    assert.equal(ghFindings.length, 2, "same line duplicate deduped; second line kept as its own finding");
+    assert.deepEqual(ghFindings.map((f) => f.line).sort(), [1, 2]);
+  });
+
+  it("sanitizes point IDs, candidate locations, and cmdline findings", () => {
+    const token = "ghp_INJECTCANARY7x9K2mP4qR6sT8uV0wY";
+    const state = { ...baseState(), pointId: `pnt_\u001b[31m${token}` };
+    const candidates: RawSecretCandidate[] = [
+      {
+        source: "proc-cmdline",
+        location: "proc:pid=1(evil\u0000name)/cmdline\u001b[31m",
+        content: `worker --token ${token}`,
+      },
+    ];
+    const result = scanPointState(state, candidates);
+    const serialized = JSON.stringify(result);
+    assert.ok(!serialized.includes(token));
+    assert.ok(!serialized.includes("\u001b"));
+    assert.ok(!serialized.includes("\u0000"));
+    assert.ok(result.pointId.startsWith("pnt_[31m"));
+    assert.ok(result.findings.some((f) => f.ruleId === "github-pat" && f.source === "proc-cmdline"));
+  });
 });

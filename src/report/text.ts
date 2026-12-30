@@ -1,20 +1,21 @@
+import { sanitizeInline, sanitizeLine } from "../scan/redact.js";
 import type { PointSafeReport } from "./model.js";
 
 export function renderText(report: PointSafeReport): string {
   const lines: string[] = [];
   const status = report.policyPassed ? "PASS" : "FAIL";
-  lines.push(`PointSafe ${report.toolVersion} — ${report.mode.toUpperCase()} [${status}]`);
-  lines.push(`Target Point : ${report.targetPointId}`);
+  lines.push(`PointSafe ${sanitizeInline(report.toolVersion)} — ${sanitizeInline(report.mode.toUpperCase())} [${status}]`);
+  lines.push(`Target Point : ${sanitizeInline(report.targetPointId)}`);
   if (report.baselinePointId) {
-    lines.push(`Baseline     : ${report.baselinePointId}`);
+    lines.push(`Baseline     : ${sanitizeInline(report.baselinePointId)}`);
   }
-  lines.push(`Risk Level   : ${report.riskLevel.toUpperCase()}`);
+  lines.push(`Risk Level   : ${sanitizeInline(report.riskLevel.toUpperCase())}`);
   lines.push(`Total Wall   : ${report.totalWallMs} ms`);
   lines.push("");
 
   if (report.policyFailures.length > 0) {
     lines.push("Policy Failures:");
-    for (const pf of report.policyFailures) lines.push(`  ✗ ${pf}`);
+    for (const pf of report.policyFailures) lines.push(`  ✗ ${sanitizeInline(pf)}`);
     lines.push("");
   }
 
@@ -29,9 +30,11 @@ export function renderText(report: PointSafeReport): string {
       for (const f of report.scan.findings) {
         const linePart = f.line !== undefined ? `:${f.line}` : "";
         lines.push(
-          `  [${f.severity.toUpperCase()}] ${f.id} ${f.ruleId} — ${f.location}${linePart} (${f.source})`,
+          `  [${sanitizeInline(f.severity.toUpperCase())}] ${sanitizeInline(f.id)} ${sanitizeInline(f.ruleId)} — ${sanitizeInline(f.location)}${linePart} (${sanitizeInline(f.source)})`,
         );
-        lines.push(`      preview=${f.redactedPreview}  sha256=${f.fingerprint}`);
+        lines.push(
+          `      preview=${sanitizeInline(f.redactedPreview)}  sha256=${sanitizeInline(f.fingerprint)}`,
+        );
       }
     }
     lines.push("");
@@ -41,7 +44,7 @@ export function renderText(report: PointSafeReport): string {
     const d = report.diff;
     lines.push(`PointDiff Changes (${d.summary.totalChanges}):`);
     if (d.summary.hasRiskyDrift) {
-      lines.push(`  Risky drift: ${d.summary.reasons.join(", ")}`);
+      lines.push(`  Risky drift: ${sanitizeInline(d.summary.reasons.join(", "))}`);
     }
     lines.push(
       `  Files     : +${d.files.added.length} / -${d.files.removed.length} / ~${d.files.modified.length}`,
@@ -58,21 +61,23 @@ export function renderText(report: PointSafeReport): string {
     }
 
     for (const p of d.listeningPorts.added) {
-      lines.push(`  + PORT ${p.protocol} ${p.address}:${p.port}`);
+      lines.push(`  + PORT ${sanitizeInline(p.protocol)} ${sanitizeInline(p.address)}:${p.port}`);
     }
     for (const proc of d.processes.added) {
-      lines.push(`  + PROC ${proc.name} (uid=${proc.uid}) ${proc.cmdline}`);
+      lines.push(
+        `  + PROC ${sanitizeInline(proc.name)} (uid=${sanitizeInline(proc.uid)}) ${sanitizeInline(proc.cmdline)}`,
+      );
     }
     for (const pkg of d.packages.added) {
-      lines.push(`  + PKG  ${pkg.manager}:${pkg.name} ${pkg.version}`);
+      lines.push(`  + PKG  ${sanitizeInline(pkg.manager)}:${sanitizeInline(pkg.name)} ${sanitizeInline(pkg.version)}`);
     }
     for (const s of d.suid.added) {
-      lines.push(`  + SUID ${s}`);
+      lines.push(`  + SUID ${sanitizeInline(s)}`);
     }
     for (const m of d.files.modified) {
-      lines.push(`  ~ FILE ${m.path} (${m.beforeSize}B -> ${m.afterSize}B)`);
+      lines.push(`  ~ FILE ${sanitizeInline(m.path)} (${m.beforeSize}B -> ${m.afterSize}B)`);
       if (m.unifiedDiff) {
-        for (const dl of m.unifiedDiff.split("\n")) lines.push(`      ${dl}`);
+        for (const dl of m.unifiedDiff.split("\n")) lines.push(`      ${sanitizeLine(dl)}`);
       }
     }
     lines.push("");
@@ -81,15 +86,15 @@ export function renderText(report: PointSafeReport): string {
   lines.push("Air-Gap & Cleanup:");
   for (const t of report.timings) {
     lines.push(
-      `  ${t.role} (${t.pointId}): boot=${t.bootMs}ms collect=${t.collectMs}ms egress=${t.airGap.egressConfiguredFalse ? "blocked" : "OPEN"} dnsBlocked=${t.airGap.dnsBlocked ?? "unknown"} removed=${t.cleanup.machineRemoved} disksRemoved=${t.cleanup.disksRemoved}`,
+      `  ${sanitizeInline(t.role)} (${sanitizeInline(t.pointId)}): boot=${t.bootMs}ms collect=${t.collectMs}ms egress=${t.airGap.egressConfiguredFalse ? "blocked" : "OPEN"} dnsBlocked=${sanitizeInline(t.airGap.dnsBlocked ?? "unknown")} removed=${t.cleanup.machineRemoved} disksRemoved=${t.cleanup.disksRemoved} disksLeft=${t.cleanup.disksLeft.length}`,
     );
   }
   if (report.warnings.length > 0) {
     lines.push("");
     lines.push("Warnings:");
-    for (const w of report.warnings) lines.push(`  ! ${w}`);
+    for (const w of report.warnings) lines.push(`  ! ${sanitizeInline(w)}`);
   }
   lines.push("");
-  lines.push(`Note: ${report.disclaimer}`);
+  lines.push(`Note: ${sanitizeInline(report.disclaimer)}`);
   return lines.join("\n");
 }

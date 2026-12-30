@@ -1,3 +1,5 @@
+export const TOOL_VERSION = "0.1.0";
+
 export type Severity = "low" | "medium" | "high" | "critical";
 export type OutputFormat = "text" | "json" | "markdown" | "html" | "sarif";
 
@@ -12,6 +14,8 @@ export interface PointSafeConfig {
   readonly scanPaths: readonly string[];
   readonly maxFileBytes: number;
   readonly maxFiles: number;
+  /** Total raw bytes of candidate file contents captured per clone (bounds guest output size). */
+  readonly maxTotalCandidateBytes: number;
   readonly execTimeoutSeconds: number;
   readonly ignoreGlobs: readonly string[];
   readonly failOn?: Severity;
@@ -25,6 +29,7 @@ export const DEFAULT_CONFIG: PointSafeConfig = {
   scanPaths: ["/etc", "/app", "/opt", "/usr/local", "/root", "/home"],
   maxFileBytes: 128 * 1024,
   maxFiles: 2500,
+  maxTotalCandidateBytes: 4 * 1024 * 1024,
   execTimeoutSeconds: 60,
   ignoreGlobs: [
     "/proc/*",

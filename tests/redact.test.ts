@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { fingerprintSecret, looksLikePlaceholder, maskSecret, redactText, shannonEntropy } from "../src/scan/redact.js";
+import {
+  fingerprintSecret,
+  looksLikePlaceholder,
+  maskSecret,
+  redactText,
+  sanitizeBlock,
+  sanitizeInline,
+  sanitizeLine,
+  shannonEntropy,
+  stripControlChars,
+} from "../src/scan/redact.js";
 
 describe("redact helpers", () => {
   it("masks secrets without exposing raw values", () => {
@@ -45,5 +55,71 @@ describe("redact helpers", () => {
       assert.ok(!scrubbed.includes(secret), `Leaked secret fragment: ${secret}`);
     }
     assert.ok(scrubbed.includes("****"));
+  });
+
+  it("redacts quoted assignments with spaces, hyphenated keys, CLI values, and $ replacement patterns", () => {
+    const phrase = "correct horse battery staple";
+    const dollar = "p$&q$1$$wR7vW4nB8tY";
+    const input = [
+      `DB_PASSWORD="${phrase}"`,
+      `client-secret: "${dollar}"`,
+      `--password "${phrase}" --token=${dollar}`,
+      `postgres://app:${dollar}@db:5432/prod`,
+      `Authorization: Bearer ${dollar}`,
+    ].join("\n");
+
+    const out = redactText(input);
+    for (const raw of [phrase, dollar]) {
+      assert.ok(!out.includes(raw), `Raw value leaked: ${raw}`);
+    }
+    assert.ok(out.includes("****"));
+    assert.match(out, /DB_PASSWORD="[^"\n]*\*\*\*\*[^"\n]*"/, "assignment quotes preserved");
+    assert.ok(out.includes("postgres://app:"), "URL structure preserved");
+    assert.ok(out.includes("@db:5432/prod"), "URL host/path preserved");
+    assert.ok(!out.includes("$&q$1"), "replacement metacharacters must not be interpreted");
+
+    // A secret containing $& must not corrupt sibling text the way String.replace would.
+    const single = redactText(`x DB_PASSWORD="${dollar}" y`);
+    assert.ok(single.startsWith("x DB_PASSWORD=\""));
+    assert.ok(single.endsWith("\" y"));
+  });
+
+  it("redacts complete and unterminated PEM blocks across variants and multiple lines", () => {
+    const pgpBody = "lQOYBFakePgpSecretBodyMaterial1234567890";
+    const encBody = "MIIEEncryptedSecretBodyMaterial1234567890";
+    const pgp =
+      `-----BEGIN PGP PRIVATE KEY BLOCK-----\n${pgpBody}\n-----END PGP PRIVATE KEY BLOCK-----`;
+    const encrypted =
+      `-----BEGIN ENCRYPTED PRIVATE KEY-----\n${encBody}\n-----END ENCRYPTED PRIVATE KEY-----`;
+    const combined = sanitizeBlock(`before\n${pgp}\n${encrypted}\nafter\n`);
+    assert.ok(!combined.includes(pgpBody));
+    assert.ok(!combined.includes(encBody));
+    assert.ok(combined.includes("before"));
+    assert.ok(combined.includes("after"));
+    assert.ok(combined.includes("-----BEGIN **** PRIVATE KEY-----"));
+
+    const open = "-----BEGIN RSA PRIVATE KEY-----\nMIIEUnterminatedSecretBodyXYZ";
+    const unterminated = sanitizeBlock(`header\n${open}`);
+    assert.ok(!unterminated.includes("MIIEUnterminatedSecretBodyXYZ"));
+    assert.ok(unterminated.includes("header"));
+    assert.ok(unterminated.includes("-----BEGIN **** PRIVATE KEY-----"));
+  });
+
+  it("strips control/ANSI/bidi characters and preserves whitespace only for diff lines", () => {
+    const raw = "a\u001b[31mred\u001b[0m\nline\t2\u202Eevil\u0000end";
+    const inline = sanitizeInline(raw);
+    assert.ok(!/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/.test(inline));
+    assert.ok(inline.includes("a[31mred[0m"));
+    assert.ok(inline.includes("line 2evilend"));
+
+    assert.equal(sanitizeLine("  indented\tline"), "  indented line");
+    assert.equal(stripControlChars("a\r\nb", true), "a\nb");
+    assert.equal(sanitizeBlock("a\r\nb\u0000c\n"), "a\nbc\n");
+  });
+
+  it("treats AWS example keys as placeholders but not high-entropy lookalikes", () => {
+    assert.equal(looksLikePlaceholder("AKIAIOSFODNN7EXAMPLE"), true);
+    assert.equal(looksLikePlaceholder("ghp_X9kL2mP4qR6sT8uV0wY1zA3bC5dE7fG9"), false);
+    assert.equal(looksLikePlaceholder("SuperStr0ngDBPass99!"), false);
   });
 });

@@ -8,6 +8,8 @@ export interface SecretRule {
   readonly minEntropy?: number;
   /** Capture group index holding the secret value to redact (default 0). */
   readonly valueGroup?: number;
+  /** Alternative capture groups (first non-empty wins), e.g. double/single/unquoted values. */
+  readonly valueGroups?: readonly number[];
   readonly description: string;
 }
 
@@ -16,7 +18,8 @@ export const SECRET_RULES: readonly SecretRule[] = [
     id: "private-key-pem",
     title: "PEM Private Key",
     severity: "critical",
-    pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g,
+    // Covers RSA/EC/DSA/OPENSSH/ENCRYPTED/PGP PRIVATE KEY BLOCK and similar headers.
+    pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/gi,
     description: "Private cryptographic key block detected.",
   },
   {
@@ -31,7 +34,9 @@ export const SECRET_RULES: readonly SecretRule[] = [
     id: "github-pat",
     title: "GitHub Token",
     severity: "critical",
-    pattern: /\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/g,
+    // No leading word boundary: tokens embedded in identifiers (e.g. `pnt_ghp_...`) must still
+    // be detected and redacted; the explicit `ghp_`/`github_pat_` prefixes keep false positives low.
+    pattern: /((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/g,
     valueGroup: 1,
     description: "GitHub personal access or OAuth token detected.",
   },
@@ -39,7 +44,8 @@ export const SECRET_RULES: readonly SecretRule[] = [
     id: "openai-api-key",
     title: "OpenAI-style API Key",
     severity: "high",
-    pattern: /\b(sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
+    // Negative lookahead keeps Anthropic `sk-ant-...` keys from matching both rules.
+    pattern: /\b(sk-(?!ant-)(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
     valueGroup: 1,
     minEntropy: 3.2,
     description: "API key matching OpenAI/sk- format detected.",
@@ -98,9 +104,10 @@ export const SECRET_RULES: readonly SecretRule[] = [
     id: "env-secret-assignment",
     title: "Sensitive Environment/Config Assignment",
     severity: "medium",
+    // Supports bare env keys, YAML keys and JSON quoted keys; captures quoted values with spaces too.
     pattern:
-      /\b([A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|PASSWD|AUTH_KEY|CLIENT_SECRET|SIGNING_KEY|ENCRYPTION_KEY|MASTER_KEY|SESSION_KEY)[A-Z0-9_]*)\s*[:=]\s*['"]?([^\s'"#;]{10,})['"]?/gi,
-    valueGroup: 2,
+      /(?:^|[\s{,;])["']?([A-Z0-9_-]{0,48}(?:SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|PASSWORD|PASSWD|AUTH[_-]?KEY|CLIENT[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|MASTER[_-]?KEY|SESSION[_-]?KEY)[A-Z0-9_-]{0,48})["']?\s*[:=]\s*(?:"([^"\r\n]{8,4096})"|'([^'\r\n]{8,4096})'|([^\s'"#;,]{10,4096}))/gi,
+    valueGroups: [2, 3, 4],
     minEntropy: 3.0,
     description: "Assignment to a sensitive variable name with a non-placeholder value.",
   },

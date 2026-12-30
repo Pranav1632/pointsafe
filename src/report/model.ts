@@ -2,6 +2,7 @@ import type { Severity } from "../config.js";
 import { meetsSeverity } from "../config.js";
 import type { PointDiffResult } from "../diff/engine.js";
 import type { PointScanResult } from "../scan/engine.js";
+import { sanitizeInline } from "../scan/redact.js";
 import type { AirGapCheck, CleanupResult } from "../virtax/runner.js";
 
 export type RiskLevel = "none" | Severity;
@@ -72,6 +73,29 @@ export function evaluatePolicy(options: {
   return { passed: failures.length === 0, failures };
 }
 
+function sanitizeTiming(t: PointTiming): PointTiming {
+  const cleanup: CleanupResult = {
+    machineRemoved: t.cleanup.machineRemoved,
+    disksRemoved: t.cleanup.disksRemoved,
+    disksLeft: t.cleanup.disksLeft.map((id) => sanitizeInline(id) as (typeof t.cleanup.disksLeft)[number]),
+    ...(t.cleanup.error ? { error: sanitizeInline(t.cleanup.error) } : {}),
+  };
+  const airGap: AirGapCheck = {
+    egressConfiguredFalse: t.airGap.egressConfiguredFalse,
+    networkId: sanitizeInline(t.airGap.networkId),
+    ...(t.airGap.dnsBlocked !== undefined ? { dnsBlocked: t.airGap.dnsBlocked } : {}),
+    ...(t.airGap.outboundBlocked !== undefined ? { outboundBlocked: t.airGap.outboundBlocked } : {}),
+  };
+  return {
+    pointId: sanitizeInline(t.pointId),
+    role: t.role,
+    bootMs: t.bootMs,
+    collectMs: t.collectMs,
+    cleanup,
+    airGap,
+  };
+}
+
 export function buildReport(input: {
   mode: "diff" | "scan" | "inspect";
   targetPointId: string;
@@ -102,14 +126,14 @@ export function buildReport(input: {
     disclaimer:
       "PointSafe performs a Point inspection and secret-exposure assessment inside an air-gapped clone. A passing result does not guarantee the VM is completely secure.",
     mode: input.mode,
-    targetPointId: input.targetPointId,
-    ...(input.baselinePointId ? { baselinePointId: input.baselinePointId } : {}),
+    targetPointId: sanitizeInline(input.targetPointId),
+    ...(input.baselinePointId ? { baselinePointId: sanitizeInline(input.baselinePointId) } : {}),
     riskLevel,
     policyPassed: policy.passed,
-    policyFailures: policy.failures,
-    timings: input.timings,
+    policyFailures: policy.failures.map(sanitizeInline),
+    timings: input.timings.map(sanitizeTiming),
     totalWallMs: input.totalWallMs,
-    warnings: input.warnings,
+    warnings: input.warnings.map(sanitizeInline),
     ...(input.scan ? { scan: input.scan } : {}),
     ...(input.diff ? { diff: input.diff } : {}),
   };

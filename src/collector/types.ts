@@ -3,7 +3,10 @@ export interface FileEntry {
   readonly size: number;
   readonly mode: string;
   readonly sha256: string;
-  /** Optional small text snapshot ONLY for safe non-secret config diffs (never printed if flagged). */
+  /**
+   * Optional small, already-redacted text snapshot ONLY for safe config diffs.
+   * Raw file contents never enter CollectedState; diff output also strips textPreview.
+   */
   readonly textPreview?: string;
 }
 

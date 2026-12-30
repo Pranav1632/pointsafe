@@ -1,5 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { connect, type Client } from "virtax";
 import { collectFromClone } from "./collector/collect.js";
 import { DEFAULT_CONFIG, type OutputFormat, type PointSafeConfig, type Severity } from "./config.js";
@@ -11,14 +12,16 @@ import { buildReport, type PointSafeReport, type PointTiming } from "./report/mo
 import { renderSarif } from "./report/sarif.js";
 import { renderText } from "./report/text.js";
 import { scanPointState } from "./scan/engine.js";
+import { sanitizeInline } from "./scan/redact.js";
 import { ensureInspectionNetwork, removeInspectionNetworkIfEmpty } from "./virtax/network.js";
-import { bootAirGappedClone, cleanupClone } from "./virtax/runner.js";
+import { bootAirGappedClone, cleanupCloneWithSweep } from "./virtax/runner.js";
 
 export interface RunOptions {
   readonly mode: "diff" | "scan" | "inspect";
   readonly targetPointId: string;
   readonly baselinePointId?: string;
   readonly config?: Partial<PointSafeConfig>;
+  readonly signal?: AbortSignal;
 }
 
 async function inspectOnePoint(
@@ -27,11 +30,15 @@ async function inspectOnePoint(
   role: "baseline" | "target",
   network: Awaited<ReturnType<typeof ensureInspectionNetwork>>["network"],
   config: PointSafeConfig,
+  signal?: AbortSignal,
 ) {
-  const clone = await bootAirGappedClone(client, pointId, network, { label: role });
+  const clone = await bootAirGappedClone(client, pointId, network, {
+    label: role,
+    ...(signal ? { signal } : {}),
+  });
   let collectMs = 0;
   try {
-    const collected = await collectFromClone(client, clone.machine, clone.point.id, config);
+    const collected = await collectFromClone(client, clone.machine, clone.point.id, config, signal);
     collectMs = collected.durationMs;
     const timing: PointTiming = {
       pointId: clone.point.id,
@@ -44,31 +51,63 @@ async function inspectOnePoint(
       },
       cleanup: config.keep
         ? { machineRemoved: false, disksRemoved: 0, disksLeft: clone.copiedDiskIds }
-        : await cleanupClone(client, clone.machine, clone.copiedDiskIds),
+        : await cleanupCloneWithSweep(client, clone),
     };
     return { collected, timing };
   } catch (err) {
     if (!config.keep) {
-      await cleanupClone(client, clone.machine, clone.copiedDiskIds);
+      await cleanupCloneWithSweep(client, clone).catch(() => {});
     }
     throw err;
   }
 }
 
 export async function runPointSafe(client: Client, opts: RunOptions): Promise<PointSafeReport> {
+  if (opts.signal?.aborted) {
+    throw new Error("Inspection aborted before start.");
+  }
+  if (opts.mode === "diff" && !opts.baselinePointId) {
+    throw new Error("Diff mode requires a baseline Point.");
+  }
   const config: PointSafeConfig = { ...DEFAULT_CONFIG, ...opts.config };
   const started = performance.now();
   const warnings: string[] = [];
   const { network, created: createdNet } = await ensureInspectionNetwork(client, config.inspectNetworkName);
 
+  const internal = new AbortController();
+  const onExternalAbort = () => internal.abort(opts.signal?.reason ?? new Error("Inspection aborted."));
+  if (opts.signal) {
+    if (opts.signal.aborted) internal.abort(opts.signal.reason);
+    else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const signal = internal.signal;
+
   try {
     const needBaseline = opts.mode === "diff" || (opts.mode === "inspect" && opts.baselinePointId !== undefined);
-    const [baselineRes, targetRes] = await Promise.all([
-      needBaseline && opts.baselinePointId
-        ? inspectOnePoint(client, opts.baselinePointId, "baseline", network, config)
-        : Promise.resolve(undefined),
-      inspectOnePoint(client, opts.targetPointId, "target", network, config),
-    ]);
+    const guarded = async (
+      pointId: string,
+      role: "baseline" | "target",
+    ): Promise<Awaited<ReturnType<typeof inspectOnePoint>>> => {
+      try {
+        return await inspectOnePoint(client, pointId, role, network, config, signal);
+      } catch (err) {
+        // Abort the sibling clone so it cleans up immediately instead of holding the network.
+        internal.abort(err);
+        throw err;
+      }
+    };
+
+    const baselineTask =
+      needBaseline && opts.baselinePointId ? guarded(opts.baselinePointId, "baseline") : Promise.resolve(undefined);
+    const targetTask = guarded(opts.targetPointId, "target");
+
+    // Wait for BOTH clones to finish and clean up before throwing a failure or removing the network.
+    const settled = await Promise.allSettled([baselineTask, targetTask]);
+    const [baselineSettled, targetSettled] = settled;
+    if (baselineSettled.status === "rejected") throw baselineSettled.reason;
+    if (targetSettled.status === "rejected") throw targetSettled.reason;
+    const baselineRes = baselineSettled.value;
+    const targetRes = targetSettled.value;
 
     const timings: PointTiming[] = [];
     if (baselineRes) {
@@ -102,6 +141,7 @@ export async function runPointSafe(client: Client, opts: RunOptions): Promise<Po
       failOnNewSuid: config.failOnNewSuid,
     });
   } finally {
+    if (opts.signal) opts.signal.removeEventListener("abort", onExternalAbort);
     if (createdNet && !config.keep) {
       await removeInspectionNetworkIfEmpty(client, network);
     }
@@ -147,7 +187,7 @@ Environment:
   VIRTAX_API_KEY   Virtax API key`;
 }
 
-function parseArgs(argv: readonly string[]): {
+export interface ParsedArgs {
   command?: string;
   positionals: string[];
   baseline?: string;
@@ -159,7 +199,23 @@ function parseArgs(argv: readonly string[]): {
   network?: string;
   keep: boolean;
   help: boolean;
-} {
+}
+
+function takeValue(argv: readonly string[], index: number, flag: string): { value: string; next: number } {
+  const arg = argv[index]!;
+  if (arg.startsWith(`${flag}=`)) {
+    const value = arg.slice(flag.length + 1);
+    if (!value) throw new Error(`Missing value for ${flag}. Run with --help for usage.`);
+    return { value, next: index };
+  }
+  const value = argv[index + 1];
+  if (value === undefined || value === "" || value.startsWith("-")) {
+    throw new Error(`Missing value for ${flag}. Run with --help for usage.`);
+  }
+  return { value, next: index + 1 };
+}
+
+export function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   let command: string | undefined;
   let baseline: string | undefined;
@@ -176,32 +232,42 @@ function parseArgs(argv: readonly string[]): {
     const arg = argv[i]!;
     if (arg === "--help" || arg === "-h") {
       help = true;
-    } else if (arg === "--baseline") {
-      baseline = argv[++i];
-    } else if (arg === "--format") {
-      const f = argv[++i] as OutputFormat;
+    } else if (arg === "--baseline" || arg.startsWith("--baseline=")) {
+      const taken = takeValue(argv, i, "--baseline");
+      baseline = taken.value;
+      i = taken.next;
+    } else if (arg === "--format" || arg.startsWith("--format=")) {
+      const taken = takeValue(argv, i, "--format");
+      const f = taken.value;
       if (!["text", "json", "markdown", "html", "sarif"].includes(f)) {
-        throw new Error(`Unsupported --format "${f}". Use text, json, markdown, html, or sarif.`);
+        throw new Error(`Unsupported --format "${sanitizeInline(f)}". Use text, json, markdown, html, or sarif.`);
       }
-      format = f;
-    } else if (arg === "--out") {
-      out = argv[++i];
-    } else if (arg === "--fail-on") {
-      const s = argv[++i] as Severity;
+      format = f as OutputFormat;
+      i = taken.next;
+    } else if (arg === "--out" || arg.startsWith("--out=")) {
+      const taken = takeValue(argv, i, "--out");
+      out = taken.value;
+      i = taken.next;
+    } else if (arg === "--fail-on" || arg.startsWith("--fail-on=")) {
+      const taken = takeValue(argv, i, "--fail-on");
+      const s = taken.value;
       if (!["low", "medium", "high", "critical"].includes(s)) {
-        throw new Error(`Invalid --fail-on severity "${s}". Use low, medium, high, or critical.`);
+        throw new Error(`Invalid --fail-on severity "${sanitizeInline(s)}". Use low, medium, high, or critical.`);
       }
-      failOn = s;
+      failOn = s as Severity;
+      i = taken.next;
     } else if (arg === "--fail-on-new-port") {
       failOnNewPort = true;
     } else if (arg === "--fail-on-new-suid") {
       failOnNewSuid = true;
-    } else if (arg === "--network") {
-      network = argv[++i];
+    } else if (arg === "--network" || arg.startsWith("--network=")) {
+      const taken = takeValue(argv, i, "--network");
+      network = taken.value;
+      i = taken.next;
     } else if (arg === "--keep") {
       keep = true;
     } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown flag "${arg}". Run with --help for usage.`);
+      throw new Error(`Unknown flag "${sanitizeInline(arg)}". Run with --help for usage.`);
     } else if (!command) {
       command = arg;
     } else {
@@ -212,40 +278,97 @@ function parseArgs(argv: readonly string[]): {
   return { command, positionals, baseline, format, out, failOn, failOnNewPort, failOnNewSuid, network, keep, help };
 }
 
+function normalizePathForCompare(p: string): string {
+  const normalized = p.replace(/\\/g, "/");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * Robust entrypoint check that works with tsx (`src/cli.ts`), compiled `dist/cli.js`,
+ * Windows paths, and `npm link` / pnpm symlinked bin shims. Never matches unrelated scripts
+ * merely because they end in `cli.ts`/`cli.js`.
+ */
+export function isEntrypoint(
+  argv1: string | undefined = process.argv[1],
+  moduleUrl: string = import.meta.url,
+): boolean {
+  if (!argv1 || !moduleUrl.startsWith("file:")) return false;
+  try {
+    const realArgv = realpathSync(argv1);
+    const modulePath = realpathSync(fileURLToPath(moduleUrl));
+    if (normalizePathForCompare(realArgv) === normalizePathForCompare(modulePath)) return true;
+  } catch {
+    // Fall through to direct URL comparison when realpath cannot resolve a virtual path.
+  }
+  try {
+    const url = pathToFileURL(argv1).href;
+    const norm = (u: string) => (process.platform === "win32" ? u.toLowerCase() : u);
+    return norm(url) === norm(moduleUrl);
+  } catch {
+    return false;
+  }
+}
+
+export interface Invocation {
+  readonly mode: RunOptions["mode"];
+  readonly targetPointId: string;
+  readonly baselinePointId?: string;
+}
+
+export function resolveInvocation(parsed: ParsedArgs): Invocation {
+  if (parsed.command === "diff") {
+    const baselinePointId = parsed.positionals[0];
+    const targetPointId = parsed.positionals[1];
+    if (!baselinePointId || !targetPointId || parsed.positionals.length !== 2) {
+      throw new Error("Usage: pointsafe diff <baseline-point> <target-point>");
+    }
+    return { mode: "diff", targetPointId, baselinePointId };
+  }
+  if (parsed.command === "scan") {
+    const targetPointId = parsed.positionals[0];
+    if (!targetPointId || parsed.positionals.length !== 1) {
+      throw new Error("Usage: pointsafe scan <point-id>");
+    }
+    return { mode: "scan", targetPointId };
+  }
+  if (parsed.command === "inspect") {
+    const targetPointId = parsed.positionals[0];
+    if (!targetPointId || parsed.positionals.length !== 1) {
+      throw new Error("Usage: pointsafe inspect <target-point> [--baseline <baseline-point>]");
+    }
+    return {
+      mode: "inspect",
+      targetPointId,
+      ...(parsed.baseline ? { baselinePointId: parsed.baseline } : {}),
+    };
+  }
+  throw new Error(`Unknown command "${sanitizeInline(parsed.command ?? "")}". Expected diff, scan, or inspect.`);
+}
+
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv.slice(2));
   if (parsed.help || !parsed.command) {
     console.log(usage());
     process.exit(parsed.help ? 0 : 2);
+    return;
   }
 
-  let mode: RunOptions["mode"];
-  let targetPointId: string | undefined;
-  let baselinePointId: string | undefined;
+  const { mode, targetPointId, baselinePointId } = resolveInvocation(parsed);
 
-  if (parsed.command === "diff") {
-    mode = "diff";
-    baselinePointId = parsed.positionals[0];
-    targetPointId = parsed.positionals[1];
-    if (!baselinePointId || !targetPointId) {
-      throw new Error("Usage: pointsafe diff <baseline-point> <target-point>");
+  const controller = new AbortController();
+  let signalCount = 0;
+  const onSignal = (signal: NodeJS.Signals) => {
+    signalCount++;
+    if (signalCount === 1) {
+      process.exitCode = 130;
+      controller.abort(new Error(`Interrupted by ${signal}; cleaning up ephemeral clones...`));
+    } else {
+      // Second signal: user insists on immediate exit.
+      process.exit(130);
     }
-  } else if (parsed.command === "scan") {
-    mode = "scan";
-    targetPointId = parsed.positionals[0];
-    if (!targetPointId) {
-      throw new Error("Usage: pointsafe scan <point-id>");
-    }
-  } else if (parsed.command === "inspect") {
-    mode = "inspect";
-    targetPointId = parsed.positionals[0];
-    baselinePointId = parsed.baseline;
-    if (!targetPointId) {
-      throw new Error("Usage: pointsafe inspect <target-point> [--baseline <baseline-point>]");
-    }
-  } else {
-    throw new Error(`Unknown command "${parsed.command}". Expected diff, scan, or inspect.`);
-  }
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
 
   const client = await connect();
   try {
@@ -260,6 +383,7 @@ async function main(): Promise<void> {
         keep: parsed.keep,
         ...(parsed.network ? { inspectNetworkName: parsed.network } : {}),
       },
+      signal: controller.signal,
     });
     const rendered = formatReport(report, parsed.format);
     if (parsed.out) {
@@ -269,16 +393,18 @@ async function main(): Promise<void> {
     } else {
       console.log(rendered);
     }
-    if (!report.policyPassed) process.exitCode = 1;
+    if (!report.policyPassed && !process.exitCode) process.exitCode = 1;
   } finally {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
     await client.close();
   }
 }
 
-const isEntrypoint = process.argv[1]?.endsWith("cli.ts") || process.argv[1]?.endsWith("cli.js");
-if (isEntrypoint) {
+if (isEntrypoint()) {
   main().catch((err) => {
-    console.error(`pointsafe error: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    const message = sanitizeInline(err instanceof Error ? err.message : String(err));
+    console.error(`pointsafe error: ${message}`);
+    if (!process.exitCode) process.exitCode = 1;
   });
 }
