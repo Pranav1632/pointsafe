@@ -103,7 +103,13 @@ function scrubSensitiveAssignments(input: string): string {
   let m: RegExpExecArray | null;
   while ((m = re.exec(input)) !== null) {
     const key = selectCapture(m, undefined, [1, 2, 3]).value;
-    if (!SENSITIVE_KEY_RE.test(key)) continue;
+    if (!SENSITIVE_KEY_RE.test(key)) {
+      // Rewind past only `key` + separator so a non-sensitive assignment earlier in the same
+      // bare/quoted string (e.g. `mode=prod\nDB_PASSWORD=...`) never hides a later secret.
+      const sepLen = m[4]?.length ?? 1;
+      re.lastIndex = Math.max(m.index + 1, m.index + key.length + sepLen);
+      continue;
+    }
     const { value, group } = selectCapture(m, undefined, [5, 6, 7]);
     if (!value || value.includes("****")) continue;
     const indices = (m as unknown as { indices?: readonly ([number, number] | undefined)[] }).indices;

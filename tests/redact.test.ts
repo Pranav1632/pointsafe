@@ -117,6 +117,19 @@ describe("redact helpers", () => {
     assert.equal(sanitizeBlock("a\r\nb\u0000c\n"), "a\nbc\n");
   });
 
+  it("redacts sensitive assignments that follow non-sensitive ones inside the same quoted or bare string", () => {
+    const dbSecret = "LiveCfgPass_4mN7pQ2rS8tU1vW";
+    const escapedNewlineCmd = `printf 'mode=production\\nport=8080\\nDB_PASSWORD=${dbSecret}\\n' > /etc/app.conf`;
+    const redactedCmd = redactText(escapedNewlineCmd);
+    assert.ok(!redactedCmd.includes(dbSecret), `leaked secret after non-sensitive key: ${redactedCmd}`);
+    assert.ok(redactedCmd.includes("****"));
+
+    const nestedQuoted = `cfg="env=prod DB_PASSWORD=${dbSecret}"`;
+    const redactedNested = redactText(nestedQuoted);
+    assert.ok(!redactedNested.includes(dbSecret), `leaked secret inside quoted non-sensitive key: ${redactedNested}`);
+    assert.ok(redactedNested.includes("****"));
+  });
+
   it("treats AWS example keys as placeholders but not high-entropy lookalikes", () => {
     assert.equal(looksLikePlaceholder("AKIAIOSFODNN7EXAMPLE"), true);
     assert.equal(looksLikePlaceholder("ghp_X9kL2mP4qR6sT8uV0wY1zA3bC5dE7fG9"), false);

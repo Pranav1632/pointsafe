@@ -83,7 +83,7 @@ async function main(): Promise<void> {
       "chmod 4755 /usr/local/bin/ps-rogue",
       "printf '* * * * * root true\\n' > /etc/cron.d/pointsafe-demo",
       `env RUNTIME_API_KEY=${FAKE_LIVE_ENV} sh -c 'while true; do nc -l -p 9099 >/dev/null 2>&1; done' </dev/null >/dev/null 2>&1 &`,
-      `{ printf 'RAM_ONLY_API_KEY=%s\\n' '${FAKE_RAM_ONLY}' | awk '{ buf=$0; system("sleep 3600") }'; } >/dev/null 2>&1 &`,
+      `sh -c 'printf "RAM_ONLY_API_KEY=%s\\n" "$1"' _ '${FAKE_RAM_ONLY}' | awk '{ buf=$0; system("sleep 3600") }' >/dev/null 2>&1 &`,
       "sleep 1",
       "ls -l /etc/app.conf /app/.env /root/.ssh/id_ed25519 /usr/local/bin/ps-rogue /etc/cron.d/pointsafe-demo",
     ].join("\n");
