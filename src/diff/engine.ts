@@ -113,6 +113,14 @@ function allEnvKeys(state: CollectedState): Set<string> {
   return set;
 }
 
+function normalizeSelfHost(path: string, text: string, hostname: string): string {
+  if (!hostname || hostname === "unknown") return text;
+  if (path === "/etc/hostname" || path === "/etc/hosts") {
+    return text.replaceAll(hostname, "<CLONE_HOST>");
+  }
+  return text;
+}
+
 export function diffPoints(baseline: CollectedState, target: CollectedState): PointDiffResult {
   // Files
   const baseFiles = new Map(baseline.files.map((f) => [f.path, f]));
@@ -126,6 +134,16 @@ export function diffPoints(baseline: CollectedState, target: CollectedState): Po
     if (!prev) {
       filesAdded.push(f);
     } else if (prev.sha256 !== f.sha256 || prev.mode !== f.mode || prev.size !== f.size) {
+      // Ignore Virtax's automatic per-clone hostname rewrite in /etc/hostname and /etc/hosts
+      // while still flagging any real changes to either file.
+      if (
+        prev.textPreview !== undefined &&
+        f.textPreview !== undefined &&
+        normalizeSelfHost(path, prev.textPreview, baseline.hostname) ===
+          normalizeSelfHost(path, f.textPreview, target.hostname)
+      ) {
+        continue;
+      }
       const unifiedDiff =
         prev.textPreview !== undefined && f.textPreview !== undefined && prev.textPreview !== f.textPreview
           ? simpleUnifiedDiff(path, prev.textPreview, f.textPreview)

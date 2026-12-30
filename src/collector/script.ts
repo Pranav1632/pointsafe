@@ -127,7 +127,7 @@ for root in ${paths}; do
     if [ "$size" -gt 0 ] && [ "$size" -le ${maxBytes} ]; then
       base=\${f##*/}
       case "$f" in
-        *.env|*.env.*|*/.env|*/.env.*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*.pem|*.key|*.p12|*.npmrc|*.pypirc|*.netrc|*credentials*|*secrets*|*.bash_history|*.zsh_history|*.ash_history|*/.aws/*|*/.kube/*|*/.docker/config.json|*/.ssh/*|/etc/*.conf|/etc/*.cfg|/etc/*.ini|/etc/*.json|/etc/*.yaml|/etc/*.yml|/etc/passwd|/etc/hosts|/etc/ssh/*|/app/*|/opt/*)
+        *.env|*.env.*|*/.env|*/.env.*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*.pem|*.key|*.p12|*.npmrc|*.pypirc|*.netrc|*credentials*|*secrets*|*.bash_history|*.zsh_history|*.ash_history|*/.aws/*|*/.kube/*|*/.docker/config.json|*/.ssh/*|/etc/*.conf|/etc/*.cfg|/etc/*.ini|/etc/*.json|/etc/*.yaml|/etc/*.yml|/etc/passwd|/etc/hosts|/etc/hostname|/etc/ssh/*|/app/*|/opt/*)
           if head -c 512 "$f" 2>/dev/null | LC_ALL=C grep -q '[^[:print:][:space:]]'; then
             : # Skip binary files
           else

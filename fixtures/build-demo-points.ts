@@ -51,26 +51,46 @@ async function main(): Promise<void> {
     seedVmId = vm.id;
 
     // Clean baseline state
-    await client.machine.exec(vm, ["sh", "-c", "mkdir -p /app /etc /root/.ssh && printf 'mode=production\\nport=8080\\n' > /etc/app.conf && printf 'ok\\n' > /app/index.html"], { user: "0" });
+    const baseSetup = await client.machine.exec(
+      vm,
+      [
+        "sh",
+        "-c",
+        "set -eu\nmkdir -p /app /etc /root/.ssh\nprintf 'mode=production\\nport=8080\\n' > /etc/app.conf\nprintf 'ok\\n' > /app/index.html\n",
+      ],
+      { user: "0" },
+    );
+    if (baseSetup.code !== 0) {
+      throw new Error(`Baseline setup failed (exit ${baseSetup.code}): ${new TextDecoder().decode(baseSetup.errors)}`);
+    }
 
     const baselinePoint = await client.machine.capture(vm, { name: "pointsafe-demo-baseline" }, { wait: true });
     createdPoints.push(baselinePoint.id);
     console.log(`Captured baseline Point: ${baselinePoint.id}`);
 
-    // Mutate state with synthetic drift + FAKE canary secrets (disk + live /proc environ)
+    // Mutate state with synthetic drift + FAKE canary secrets (disk + live /proc environ).
+    // Use newline-separated commands (NOT `&& ... &`) so every file write completes before
+    // the background listener launches.
     const mutateScript = [
+      "set -eu",
       "mkdir -p /app /root/.ssh /usr/local/bin /etc/cron.d",
       `printf 'mode=production\\nport=8080\\nDB_PASSWORD=${FAKE_CFG_DB}\\n' > /etc/app.conf`,
       `printf 'GITHUB_TOKEN=${FAKE_GH}\\nAWS_ACCESS_KEY_ID=${FAKE_AWS}\\n' > /app/.env`,
       `printf '-----BEGIN RSA PRIVATE KEY-----\\n${FAKE_PEM_BODY}\\n-----END RSA PRIVATE KEY-----\\n' > /root/.ssh/id_ed25519`,
       "chmod 600 /root/.ssh/id_ed25519",
-      "cp /bin/busybox /usr/local/bin/ps-rogue && chmod 4755 /usr/local/bin/ps-rogue",
+      "cp /bin/busybox /usr/local/bin/ps-rogue",
+      "chmod 4755 /usr/local/bin/ps-rogue",
       "printf '* * * * * root true\\n' > /etc/cron.d/pointsafe-demo",
       `env RUNTIME_API_KEY=${FAKE_LIVE_ENV} sh -c 'while true; do nc -l -p 9099 >/dev/null 2>&1; done' </dev/null >/dev/null 2>&1 &`,
       "sleep 1",
-    ].join(" && ");
+      "ls -l /etc/app.conf /app/.env /root/.ssh/id_ed25519 /usr/local/bin/ps-rogue /etc/cron.d/pointsafe-demo",
+    ].join("\n");
 
-    await client.machine.exec(vm, ["sh", "-c", mutateScript], { user: "0" });
+    const mutSetup = await client.machine.exec(vm, ["sh", "-c", mutateScript], { user: "0" });
+    if (mutSetup.code !== 0) {
+      throw new Error(`Mutation setup failed (exit ${mutSetup.code}): ${new TextDecoder().decode(mutSetup.errors)}`);
+    }
+    console.log("Mutation setup output:\n" + new TextDecoder().decode(mutSetup.output));
 
     const targetPoint = await client.machine.capture(vm, { name: "pointsafe-demo-target" }, { wait: true });
     createdPoints.push(targetPoint.id);
