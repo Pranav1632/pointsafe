@@ -11,7 +11,7 @@ import { formatReport, runPointSafe } from "../src/cli.js";
  *    - modifies /etc/app.conf (adds fake DB_PASSWORD)
  *    - writes /app/.env with fake GitHub token + fake AWS key
  *    - drops a dummy SSH private key filename & header
- *    - launches a live process with a secret ONLY in /proc/*/environ listening on TCP 9099
+ *    - launches a live process with a secret ONLY in /proc/PID/environ listening on TCP 9099
  *    - marks a tiny helper file SUID and adds a cron file
  * 4. Captures `targetPoint`.
  * 5. Runs `pointsafe inspect` (air-gapped clones with `egress: false`).
@@ -46,6 +46,7 @@ async function main(): Promise<void> {
       { wait: true },
     );
     if (!("arrived" in arrival)) throw new Error("Failed to start fixture VM");
+    if (arrival.arrived.kind !== "oci") throw new Error("Expected OCI fixture VM");
     const vm = arrival.arrived;
     seedVmId = vm.id;
 
@@ -65,7 +66,7 @@ async function main(): Promise<void> {
       "chmod 600 /root/.ssh/id_ed25519",
       "cp /bin/busybox /usr/local/bin/ps-rogue && chmod 4755 /usr/local/bin/ps-rogue",
       "printf '* * * * * root true\\n' > /etc/cron.d/pointsafe-demo",
-      `env RUNTIME_API_KEY=${FAKE_LIVE_ENV} nohup sh -c 'while true; do nc -l -p 9099 >/dev/null 2>&1; done' >/dev/null 2>&1 &`,
+      `env RUNTIME_API_KEY=${FAKE_LIVE_ENV} sh -c 'while true; do nc -l -p 9099 >/dev/null 2>&1; done' </dev/null >/dev/null 2>&1 &`,
       "sleep 1",
     ].join(" && ");
 
