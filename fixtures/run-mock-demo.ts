@@ -11,6 +11,7 @@ function b64(text: string): string {
 const FAKE_GH = "ghp_DEMOFAKE7x9K2mP4qR6sT8uV0wY1zA3bC";
 const FAKE_AWS = "AKIAIOSFODNN7EXAMPLE";
 const FAKE_LIVE_ENV = "DemoMemOnly_9kP2xQ7vL4nR8wT5";
+const FAKE_RAM_ONLY = "DemoRamHeap_7mQ2xP9vL4nR8wT5";
 const FAKE_CFG_DB = "DemoDbPass_4mN7pQ2rS8tU1vW";
 
 async function main(): Promise<void> {
@@ -48,6 +49,7 @@ async function main(): Promise<void> {
             `PS|PROC|1|node|1000|34816|/usr/bin/node|${b64("node /app/server.js")}`,
             `PS|PROC|77|debug-agent|0|8192|/usr/local/bin/debug-agent|${b64("debug-agent --listen 0.0.0.0:9099")}`,
             `PS|SECCAND|proc-environ|pid=77:debug-agent|${b64(`PATH=/usr/bin\0OPENAI_API_KEY=${FAKE_LIVE_ENV}\0`)}`,
+            `PS|SECCAND|proc-mem|77|b64:${b64("debug-agent")}|b64:${b64("heap")}|b64:${b64(`RAM_ONLY_API_KEY=${FAKE_RAM_ONLY}\n`)}`,
             "PS|PORT|tcp|00000000:1F90",
             "PS|PORT|tcp|00000000:238B",
             "PS|FILE|/etc/app.conf|68|644|bbb222",

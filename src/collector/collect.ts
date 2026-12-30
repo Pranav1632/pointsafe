@@ -144,6 +144,7 @@ export function parseCollectorOutput(pointId: string, rawStdout: string): {
   let authorizedKeysCount = 0;
 
   const files: FileEntry[] = [];
+  const fileIndexByPath = new Map<string, number>();
   const packages: PackageEntry[] = [];
   const processes: ProcessEntry[] = [];
   const listeningPorts: ListeningPort[] = [];
@@ -255,6 +256,9 @@ export function parseCollectorOutput(pointId: string, rawStdout: string): {
         const mode = sanitizeInline(decodeField(parts[4] ?? "")) || "unknown";
         const sha256 = sanitizeInline(decodeField(parts[5] ?? "")) || "unavailable";
         if (path) {
+          if (!fileIndexByPath.has(path)) {
+            fileIndexByPath.set(path, files.length);
+          }
           files.push({ path, size, mode, sha256 });
         }
         break;
@@ -274,6 +278,19 @@ export function parseCollectorOutput(pointId: string, rawStdout: string): {
             const procName = sanitizeInline(decodeField(parts[4] ?? "")) || "unknown";
             addEnvCandidate(pid, procName, decodeBlob(parts[5] ?? ""));
           }
+        } else if (sourceKind === "proc-mem") {
+          const parsedPid = Number.parseInt(parts[3] ?? "", 10);
+          const pid = Number.isFinite(parsedPid) ? parsedPid : 0;
+          const procName = sanitizeInline(decodeField(parts[4] ?? "")) || "unknown";
+          const region = sanitizeInline(decodeField(parts[5] ?? "")) || "mem";
+          const text = decodeBlob(parts[6] ?? "");
+          if (pid > 0 && text) {
+            candidates.push({
+              source: "proc-mem",
+              location: `proc:pid=${pid}(${procName})/mem:${region}`,
+              content: text,
+            });
+          }
         } else if (sourceKind === "file") {
           const path = sanitizeInline(decodeField(parts[3] ?? ""));
           const fileMode = sanitizeInline(decodeField(parts[4] ?? "")) || undefined;
@@ -290,8 +307,8 @@ export function parseCollectorOutput(pointId: string, rawStdout: string): {
               text.length <= 8192 &&
               (path.startsWith("/etc/") || path.endsWith(".conf") || path.endsWith(".cfg") || path.endsWith(".ini"))
             ) {
-              const idx = files.findIndex((f) => f.path === path);
-              if (idx >= 0) {
+              const idx = fileIndexByPath.get(path);
+              if (idx !== undefined) {
                 files[idx] = { ...files[idx]!, textPreview: sanitizeBlock(text) };
               }
             }

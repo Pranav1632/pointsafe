@@ -190,11 +190,18 @@ describe("report renderers", () => {
     assert.doesNotThrow(() => JSON.parse(outputs.json));
     assert.doesNotThrow(() => JSON.parse(outputs.sarif));
 
-    // HTML must escape tags, quotes and diff blocks.
+    // HTML must escape tags, quotes and diff blocks, and ship interactive zero-CDN controls.
     assert.ok(!outputs.html.includes("<script>"));
     assert.ok(outputs.html.includes("&lt;script&gt;"));
     assert.ok(!outputs.html.includes('onmouseover="'));
     assert.ok(!outputs.html.includes('<pre>\n+DB_PASSWORD="' + RAW_PHRASE));
+    assert.ok(outputs.html.includes('role="tablist"'));
+    assert.ok(outputs.html.includes('hidden="until-found"'));
+    assert.ok(outputs.html.includes('id="ps-finding-search"'));
+    assert.ok(outputs.html.includes('id="ps-source-filter"'));
+    assert.ok(outputs.html.includes('data-sev-filter="critical"'));
+    assert.ok(outputs.html.includes('command="--copy"'));
+    assert.ok(outputs.html.includes('<script data-pointsafe-ui="1">'));
 
     // Markdown fences must outgrow backtick runs in diff content, pipes in table cells escaped,
     // and plain Markdown text HTML-escaped.

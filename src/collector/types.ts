@@ -64,7 +64,7 @@ export interface CollectedState {
  * NEVER serialized into reports, logs, or CollectedState.
  */
 export interface RawSecretCandidate {
-  readonly source: "file" | "proc-environ" | "proc-cmdline";
+  readonly source: "file" | "proc-environ" | "proc-cmdline" | "proc-mem";
   readonly location: string;
   readonly line?: number;
   readonly keyName?: string;

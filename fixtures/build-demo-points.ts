@@ -21,6 +21,7 @@ async function main(): Promise<void> {
   const FAKE_GH = ["ghp", "_LIVEPROOF7x9K2mP4qR6sT8uV0wY1zA3bC"].join("");
   const FAKE_AWS = ["AKIA", "IOSFODNN7LIVEPRO"].join("");
   const FAKE_LIVE_ENV = ["LiveEnvCanary", "_9kP2xQ7vL4nR8wT5"].join("");
+  const FAKE_RAM_ONLY = ["LiveRamOnly", "_7mQ2xP9vL4nR8wT5"].join("");
   const FAKE_CFG_DB = ["LiveCfgPass", "_4mN7pQ2rS8tU1vW"].join("");
   const FAKE_PEM_BODY = "MIIEpAIBAAKCAQEAFAKELIVEPROOFBODY";
 
@@ -82,6 +83,7 @@ async function main(): Promise<void> {
       "chmod 4755 /usr/local/bin/ps-rogue",
       "printf '* * * * * root true\\n' > /etc/cron.d/pointsafe-demo",
       `env RUNTIME_API_KEY=${FAKE_LIVE_ENV} sh -c 'while true; do nc -l -p 9099 >/dev/null 2>&1; done' </dev/null >/dev/null 2>&1 &`,
+      `{ printf 'RAM_ONLY_API_KEY=%s\\n' '${FAKE_RAM_ONLY}' | awk '{ buf=$0; system("sleep 3600") }'; } >/dev/null 2>&1 &`,
       "sleep 1",
       "ls -l /etc/app.conf /app/.env /root/.ssh/id_ed25519 /usr/local/bin/ps-rogue /etc/cron.d/pointsafe-demo",
     ].join("\n");
@@ -104,12 +106,12 @@ async function main(): Promise<void> {
     const machinesBefore = (await client.machine.list()).length;
     const disksBefore = (await client.disk.list()).length;
 
-    // Run PointSafe inspect across both Points inside air-gapped clones.
+    // Run PointSafe inspect across both Points inside air-gapped clones (including bounded /proc/PID/mem).
     const report = await runPointSafe(client, {
       mode: "inspect",
       baselinePointId: baselinePoint.id,
       targetPointId: targetPoint.id,
-      config: { failOn: "high", failOnNewPort: true, failOnNewSuid: true },
+      config: { failOn: "high", failOnNewPort: true, failOnNewSuid: true, includeProcMem: true },
     });
 
     const formats = ["text", "json", "markdown", "html", "sarif"] as const;
@@ -119,7 +121,7 @@ async function main(): Promise<void> {
       const ext = fmt === "markdown" ? "md" : fmt === "text" ? "txt" : fmt;
       writeFileSync(`reports/live-report.${ext}`, rendered, "utf8");
 
-      for (const secret of [FAKE_GH, FAKE_AWS, FAKE_LIVE_ENV, FAKE_CFG_DB, FAKE_PEM_BODY]) {
+      for (const secret of [FAKE_GH, FAKE_AWS, FAKE_LIVE_ENV, FAKE_RAM_ONLY, FAKE_CFG_DB, FAKE_PEM_BODY]) {
         if (rendered.includes(secret)) {
           throw new Error(`SECURITY FAILURE: raw canary leaked into ${fmt} report!`);
         }
@@ -137,6 +139,9 @@ async function main(): Promise<void> {
     }
     if (!report.scan.findings.some((f) => f.source === "proc-environ")) {
       throw new Error("Expected at least one live proc-environ finding!");
+    }
+    if (!report.scan.findings.some((f) => f.source === "proc-mem")) {
+      throw new Error("Expected at least one live proc-mem (heap/RAM-only) finding!");
     }
     if (!report.diff || report.diff.listeningPorts.added.length < 1) {
       throw new Error("Expected PointDiff to detect added listening port 9099!");

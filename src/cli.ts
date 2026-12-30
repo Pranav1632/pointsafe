@@ -178,6 +178,7 @@ Options:
   --fail-on <low|medium|high|critical>       Exit 1 if findings meet threshold
   --fail-on-new-port                         Exit 1 if PointDiff sees new listening port
   --fail-on-new-suid                         Exit 1 if PointDiff sees new SUID/SGID binary
+  --include-proc-mem                         Scan bounded live /proc/*/mem regions (heap, stack, anon)
   --network <name>                           Inspection network name (default: pointsafe-airgap)
   --keep                                     Keep temporary clone VM for manual inspection
   --help                                     Show help
@@ -196,6 +197,7 @@ export interface ParsedArgs {
   failOn?: Severity;
   failOnNewPort: boolean;
   failOnNewSuid: boolean;
+  includeProcMem: boolean;
   network?: string;
   keep: boolean;
   help: boolean;
@@ -224,6 +226,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let failOn: Severity | undefined;
   let failOnNewPort = false;
   let failOnNewSuid = false;
+  let includeProcMem = false;
   let network: string | undefined;
   let keep = false;
   let help = false;
@@ -260,6 +263,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       failOnNewPort = true;
     } else if (arg === "--fail-on-new-suid") {
       failOnNewSuid = true;
+    } else if (arg === "--include-proc-mem") {
+      includeProcMem = true;
     } else if (arg === "--network" || arg.startsWith("--network=")) {
       const taken = takeValue(argv, i, "--network");
       network = taken.value;
@@ -275,7 +280,20 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     }
   }
 
-  return { command, positionals, baseline, format, out, failOn, failOnNewPort, failOnNewSuid, network, keep, help };
+  return {
+    command,
+    positionals,
+    baseline,
+    format,
+    out,
+    failOn,
+    failOnNewPort,
+    failOnNewSuid,
+    includeProcMem,
+    network,
+    keep,
+    help,
+  };
 }
 
 function normalizePathForCompare(p: string): string {
@@ -380,6 +398,7 @@ async function main(): Promise<void> {
         ...(parsed.failOn ? { failOn: parsed.failOn } : {}),
         failOnNewPort: parsed.failOnNewPort,
         failOnNewSuid: parsed.failOnNewSuid,
+        includeProcMem: parsed.includeProcMem,
         keep: parsed.keep,
         ...(parsed.network ? { inspectNetworkName: parsed.network } : {}),
       },

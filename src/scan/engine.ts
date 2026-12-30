@@ -15,7 +15,7 @@ export interface SecurityFinding {
   readonly ruleId: string;
   readonly title: string;
   readonly severity: Severity;
-  readonly source: "file" | "proc-environ" | "proc-cmdline" | "artifact";
+  readonly source: "file" | "proc-environ" | "proc-cmdline" | "proc-mem" | "artifact";
   readonly location: string;
   readonly line?: number;
   readonly redactedPreview: string;
@@ -83,9 +83,20 @@ export function scanPointState(
     re: new RegExp(rule.pattern.source, rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`),
   }));
   const matchedAtLoc = new Set<string>();
+  const procPidReported = new Set<string>();
 
-  for (const cand of candidates) {
+  const extractPid = (location: string): string | undefined => /^proc:pid=(\d+)\(/.exec(location)?.[1];
+
+  // Scan environ/cmdline/file before proc-mem so stack/heap copies of already-reported
+  // env/cmdline secrets for the same PID do not create noisy duplicate alerts.
+  const orderedCandidates = [
+    ...candidates.filter((c) => c.source !== "proc-mem"),
+    ...candidates.filter((c) => c.source === "proc-mem"),
+  ];
+
+  for (const cand of orderedCandidates) {
     const safeLocation = sanitizeInline(cand.location);
+    const procPid = cand.source === "file" ? undefined : extractPid(safeLocation);
     const lines = cand.content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const lineText = lines[i]!;
@@ -113,9 +124,24 @@ export function scanPointState(
           if (rule.id === "env-secret-assignment" && matchedAtLoc.has(locLineKey)) continue;
           matchedAtLoc.add(locLineKey);
 
-          // Upgrade env/config finding severity if found specifically inside live /proc/*/environ.
+          if (procPid) {
+            const pidKey = `${procPid}|${rule.id}|${fp}`;
+            if (cand.source === "proc-mem" && procPidReported.has(pidKey)) continue;
+            procPidReported.add(pidKey);
+          }
+
+          // Upgrade env/config finding severity if found inside live /proc/*/environ or /proc/*/mem.
           const severity: Severity =
-            rule.id === "env-secret-assignment" && cand.source === "proc-environ" ? "high" : rule.severity;
+            rule.id === "env-secret-assignment" && (cand.source === "proc-environ" || cand.source === "proc-mem")
+              ? "high"
+              : rule.severity;
+
+          const description =
+            cand.source === "proc-environ"
+              ? `${rule.description} (live process memory/environ — missed by static image scanners)`
+              : cand.source === "proc-mem"
+                ? `${rule.description} (live process heap/memory — invisible to disk and environ scanners)`
+                : rule.description;
 
           pushFinding({
             ruleId: rule.id,
@@ -127,10 +153,7 @@ export function scanPointState(
             redactedPreview:
               rule.id === "private-key-pem" ? "-----BEGIN **** PRIVATE KEY-----" : maskSecret(rawValue),
             fingerprint: fp,
-            description:
-              cand.source === "proc-environ"
-                ? `${rule.description} (live process memory/environ — missed by static image scanners)`
-                : rule.description,
+            description,
           });
         }
       }

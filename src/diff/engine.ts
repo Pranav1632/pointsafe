@@ -269,10 +269,17 @@ function allEnvKeys(state: CollectedState): Set<string> {
   return set;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function normalizeSelfHost(path: string, text: string, hostname: string): string {
   if (!hostname || hostname === "unknown") return text;
   if (path === "/etc/hostname" || path === "/etc/hosts") {
-    return text.replaceAll(hostname, "<CLONE_HOST>");
+    // Match only standalone hostname tokens so short hostnames never mask edits to substrings
+    // such as `app-db.internal` in `/etc/hosts`.
+    const re = new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(hostname)}(?![A-Za-z0-9_.-])`, "g");
+    return text.replace(re, "<CLONE_HOST>");
   }
   return text;
 }

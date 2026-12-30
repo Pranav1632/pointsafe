@@ -269,5 +269,18 @@ describe("PointDiff engine", () => {
       }),
     );
     assert.equal(realHostnameChange.files.modified.length, 1);
+
+    // Short hostnames must not mask edits to sibling tokens (e.g. `app` inside `app-db.internal`).
+    const siblingHostChange = diffPoints(
+      emptyState({
+        hostname: "app",
+        files: [{ path: "/etc/hosts", size: 28, mode: "644", sha256: "h1", textPreview: "127.0.0.1 app app-db.internal\n" }],
+      }),
+      emptyState({
+        hostname: "web",
+        files: [{ path: "/etc/hosts", size: 28, mode: "644", sha256: "h2", textPreview: "127.0.0.1 web web-db.internal\n" }],
+      }),
+    );
+    assert.equal(siblingHostChange.files.modified.length, 1);
   });
 });

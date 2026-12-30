@@ -36,6 +36,7 @@ describe("PointSafe CLI argument parsing and target resolution", () => {
       "--fail-on=high",
       "--fail-on-new-port",
       "--fail-on-new-suid",
+      "--include-proc-mem",
       "--network=airgap-custom",
     ]);
     assert.equal(parsed.command, "diff");
@@ -45,6 +46,7 @@ describe("PointSafe CLI argument parsing and target resolution", () => {
     assert.equal(parsed.failOn, "high");
     assert.equal(parsed.failOnNewPort, true);
     assert.equal(parsed.failOnNewSuid, true);
+    assert.equal(parsed.includeProcMem, true);
     assert.equal(parsed.network, "airgap-custom");
     assert.equal(parsed.keep, false);
     assert.equal(parsed.help, false);

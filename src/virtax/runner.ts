@@ -251,9 +251,9 @@ export async function bootAirGappedClone(
  * Stops and removes an ephemeral inspection clone along with all of its copied disks.
  * Leaves the original source Point completely untouched.
  *
- * Handles the SDK's `disks-not-said` failure (machine removed, disks left), machines that are
- * already gone, and partial failures where a tracked copied disk must still be removed
- * explicitly. Never throws: the caller always learns what was actually cleaned up.
+ * Removes the machine without `{ disks: "all" }` so the control node's full `left` disk list is
+ * never lost when a single `Disk.Remove` fails, and handles already-gone machines and partial
+ * failures explicitly. Never throws: the caller always learns what was actually cleaned up.
  */
 export async function cleanupClone(
   client: Client,
@@ -274,51 +274,25 @@ export async function cleanupClone(
 
   let leftFromRemove: readonly DiskId[] = [];
   try {
-    const removed = await client.machine.remove(machine, { disks: "all" });
+    // Call `machine.remove(machine)` without `{ disks: "all" }` so the SDK always returns the full
+    // `left` disk list instead of throwing `disks-not-said` or aborting mid-loop on the first failing
+    // `Disk.Remove` (which would hide remaining untracked disk IDs from us).
+    const removed = await client.machine.remove(machine);
     machineRemoved = true;
     leftFromRemove = removed.left;
-    for (const id of removed.disks) {
-      removedDisks.add(id);
-      disksRemoved++;
-    }
     for (const id of removed.left) disksLeft.add(id);
   } catch (err) {
     const code = failureCode(err);
-    if (code === "disks-not-said") {
-      // Virtax SDK removes the machine first, then throws disks-not-said when the control
-      // answer named no disks. Verify (best-effort) and clean tracked disks explicitly below.
-      const gone = await isMachineGone(client, machine);
-      if (gone === false) {
-        try {
-          await client.machine.remove(machine);
-          machineRemoved = true;
-        } catch (fallbackErr) {
-          const fallbackCode = failureCode(fallbackErr);
-          if (fallbackCode === "no-such-machine") machineRemoved = true;
-          else errors.push(errorText(fallbackErr));
-        }
-      } else {
-        // gone === true, or unknown (an unreadable control still follows the SDK contract).
-        machineRemoved = true;
-      }
-    } else if (code === "no-such-machine") {
+    if (code === "no-such-machine") {
       machineRemoved = true;
+    } else if (code === "disks-not-said") {
+      const gone = await isMachineGone(client, machine);
+      machineRemoved = gone !== false;
+      if (!machineRemoved) errors.push(errorText(err));
     } else {
-      errors.push(errorText(err));
-      // Try a plain remove (without deleting disks) so tracked disk cleanup can still succeed.
-      try {
-        await client.machine.remove(machine);
-        machineRemoved = true;
-      } catch (fallbackErr) {
-        const fallbackCode = failureCode(fallbackErr);
-        if (fallbackCode === "no-such-machine" || fallbackCode === "disks-not-said") {
-          machineRemoved = true;
-        } else {
-          const gone = await isMachineGone(client, machine);
-          if (gone === true) machineRemoved = true;
-          else errors.push(errorText(fallbackErr));
-        }
-      }
+      const gone = await isMachineGone(client, machine);
+      if (gone === true) machineRemoved = true;
+      else errors.push(errorText(err));
     }
   }
 
@@ -374,8 +348,10 @@ async function cleanupAndSweep(
   } catch (err) {
     swept = { machinesRemoved: 0, disksRemoved: 0, errors: [errorText(err)] };
   }
-  // A second pass reconciles local state (no-such-machine / no-such-disk become clean).
-  const second = await cleanupClone(client, machine, copiedDiskIds);
+  // A second pass reconciles local state (no-such-machine / no-such-disk become clean)
+  // and retries any untracked disks reported in `first.disksLeft` even if unlabeled.
+  const allDiskIds = [...new Set<DiskId>([...copiedDiskIds, ...first.disksLeft])];
+  const second = await cleanupClone(client, machine, allDiskIds);
   const errors = [...swept.errors, ...(second.error ? [second.error] : [])];
   const leftover = !second.machineRemoved || second.disksLeft.length > 0;
   return {

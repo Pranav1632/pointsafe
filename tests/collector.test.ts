@@ -164,5 +164,34 @@ describe("collector parser", () => {
     assert.ok(!script.includes('-s "$piddir/environ"'));
     assert.ok(script.includes('if [ "$pid" != "$$" ] && [ -r "$piddir/environ" ]; then'));
     assert.ok(script.includes("PS|SECCAND|proc-environ|$pid|$(enc \"$name\")|$env_blob"));
+    assert.ok(!script.includes("PS|SECCAND|proc-mem|"), "proc-mem scan must be opt-in");
+    assert.ok(script.includes("head -c 1024"), "cmdline cap raised to 1024 bytes");
+
+    const memScript = buildCollectorScript({
+      ...DEFAULT_CONFIG,
+      includeProcMem: true,
+      maxProcMemRegionBytes: 65536,
+      maxTotalProcMemBytes: 131072,
+    });
+    assert.ok(memScript.includes("PS|SECCAND|proc-mem|$pid|$(enc \"$pname\")|$(enc \"$region_label\")|$mem_blob"));
+    assert.ok(memScript.includes("65536"));
+    assert.ok(memScript.includes("131072"));
+    assert.ok(memScript.includes("PAGE_SIZE="));
+    assert.ok(memScript.includes("skip=\"$skip_pages\""));
+  });
+
+  it("parses encoded proc-mem candidate records with hostile process/region metadata", () => {
+    const ramSecret = "RamOnlyParser_7mQ2xP9vL4nR8wT5";
+    const sample = [
+      "PS|HOST|mem-vm",
+      `PS|SECCAND|proc-mem|88|${enc("awk|worker")}|${enc("heap")}|${enc(`RAM_ONLY_API_KEY=${ramSecret}\n`)}`,
+      "PS|DONE|OK",
+    ].join("\n");
+    const { state, candidates } = parseCollectorOutput("pnt_mem", sample);
+    assert.equal(state.warnings.length, 0);
+    const memCand = candidates.find((c) => c.source === "proc-mem");
+    assert.ok(memCand);
+    assert.equal(memCand.location, "proc:pid=88(awk|worker)/mem:heap");
+    assert.ok(memCand.content.includes(ramSecret));
   });
 });

@@ -214,6 +214,58 @@ describe("PointSafe Virtax lifecycle hardening (wire-level fake)", () => {
     }
   });
 
+  it("retries untracked disks reported in first Machine.Remove `left` during sweep retry", async () => {
+    let fakeLeft!: Control;
+    let failuresLeft = 1;
+    let removedLeftOnce = false;
+    let unlabeledLeftId = "";
+    fakeLeft = await control({
+      handlers: {
+        "Machine.Remove": (call: { request: Bag }) => {
+          const mRec = maps(fakeLeft).machines.get(call.request["machine"]);
+          if (!mRec) throw new Failed("missing", "no such machine", { machine: call.request["machine"] });
+          maps(fakeLeft).machines.delete(mRec["id"]);
+          if (!removedLeftOnce) {
+            removedLeftOnce = true;
+            return { removed: mRec["id"], disks: [], left: [unlabeledLeftId] };
+          }
+          return { removed: mRec["id"], disks: [], left: [] };
+        },
+        "Disk.Remove": (call: { request: Bag }) => {
+          const id = call.request["disk"] as string;
+          if (id === unlabeledLeftId && failuresLeft > 0) {
+            failuresLeft--;
+            throw new Failed("unavailable", "transient left disk failure", { disk: id });
+          }
+          if (!maps(fakeLeft).disks.has(id)) throw new Failed("missing", "no such disk", { disk: id });
+          maps(fakeLeft).disks.delete(id);
+          return { removed: id };
+        },
+      },
+    });
+    const clientLeft = await connect({ endpoint: "http://127.0.0.1:1", apiKey: "vxk_fake_test_key" });
+    try {
+      const bootL = await clientLeft.image.oci("docker.io/library/alpine:3.21", { name: "left-boot" });
+      const mL = await clientLeft.machine.create({ name: "left-vm", from: bootL, devices: [] }, { wait: true });
+      if (!("arrived" in mL)) throw new Error("left seed VM failed");
+      const orphan = await clientLeft.disk.create({ size: 1024 * 1024, name: "orphan-no-label" });
+      unlabeledLeftId = orphan.id;
+
+      const leftRecovered = await cleanupCloneWithSweep(clientLeft, {
+        machine: mL.arrived as OciMachine,
+        copiedDiskIds: [],
+        runId: "abcd1234",
+      });
+      assert.equal(leftRecovered.machineRemoved, true);
+      assert.deepEqual(leftRecovered.disksLeft, []);
+      assert.equal(leftRecovered.error, undefined);
+      assert.ok(!maps(fakeLeft).disks.has(unlabeledLeftId), "untracked left disk must be removed on pass 2");
+    } finally {
+      await clientLeft.close();
+      await fakeLeft.close();
+    }
+  });
+
   it("cleans the stuck machine and copied disks after calledOff and overtaken waits", async () => {
     for (const mode of ["calledOff", "overtaken"] as const) {
       let fake!: Control;

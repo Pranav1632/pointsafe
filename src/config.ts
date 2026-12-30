@@ -16,6 +16,12 @@ export interface PointSafeConfig {
   readonly maxFiles: number;
   /** Total raw bytes of candidate file contents captured per clone (bounds guest output size). */
   readonly maxTotalCandidateBytes: number;
+  /** Best-effort bounded scan of readable `/proc/PID/mem` heap, stack, and anonymous mappings. */
+  readonly includeProcMem: boolean;
+  /** Maximum raw bytes read from a single `/proc/PID/mem` region. */
+  readonly maxProcMemRegionBytes: number;
+  /** Maximum total raw bytes read across all `/proc/PID/mem` regions per clone. */
+  readonly maxTotalProcMemBytes: number;
   readonly execTimeoutSeconds: number;
   readonly ignoreGlobs: readonly string[];
   readonly failOn?: Severity;
@@ -30,6 +36,9 @@ export const DEFAULT_CONFIG: PointSafeConfig = {
   maxFileBytes: 128 * 1024,
   maxFiles: 2500,
   maxTotalCandidateBytes: 4 * 1024 * 1024,
+  includeProcMem: false,
+  maxProcMemRegionBytes: 256 * 1024,
+  maxTotalProcMemBytes: 8 * 1024 * 1024,
   execTimeoutSeconds: 60,
   ignoreGlobs: [
     "/proc/*",

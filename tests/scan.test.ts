@@ -176,4 +176,37 @@ describe("PointScan engine", () => {
     assert.ok(result.pointId.startsWith("pnt_[31m"));
     assert.ok(result.findings.some((f) => f.ruleId === "github-pat" && f.source === "proc-cmdline"));
   });
+
+  it("detects RAM-only proc-mem secrets, upgrades severity, and deduplicates same-PID env duplicates", () => {
+    const ramOnly = "RamHeapOnly_9kP2xQ7vL4nR8wT5";
+    const envDup = "EnvAlsoOnStack_3zM6nB9vC2xL5kJ";
+    const candidates: RawSecretCandidate[] = [
+      {
+        source: "proc-environ",
+        location: "proc:pid=10(sh)/environ:RUNTIME_API_KEY",
+        keyName: "RUNTIME_API_KEY",
+        content: `RUNTIME_API_KEY=${envDup}`,
+      },
+      {
+        source: "proc-mem",
+        location: "proc:pid=10(sh)/mem:stack",
+        content: `RUNTIME_API_KEY=${envDup}\n`,
+      },
+      {
+        source: "proc-mem",
+        location: "proc:pid=22(awk)/mem:heap",
+        content: `unrelated noise string\nRAM_ONLY_API_KEY=${ramOnly}\n`,
+      },
+    ];
+    const result = scanPointState(baseState(), candidates);
+    const serialized = JSON.stringify(result);
+    assert.ok(!serialized.includes(ramOnly), "raw proc-mem secret leaked");
+    assert.ok(!serialized.includes(envDup), "raw proc-environ secret leaked");
+
+    const memFindings = result.findings.filter((f) => f.source === "proc-mem");
+    assert.equal(memFindings.length, 1, "stack copy of pid=10 environ secret should be deduped");
+    assert.equal(memFindings[0]!.location, "proc:pid=22(awk)/mem:heap");
+    assert.equal(memFindings[0]!.severity, "high");
+    assert.match(memFindings[0]!.description, /heap\/memory/);
+  });
 });

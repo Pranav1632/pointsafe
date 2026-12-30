@@ -22,6 +22,83 @@ export function buildCollectorScript(config: PointSafeConfig): string {
   const maxBytes = Math.max(1024, positiveInt(config.maxFileBytes, 128 * 1024));
   const maxFiles = Math.max(50, positiveInt(config.maxFiles, 2500));
   const maxTotalBytes = Math.max(1024, positiveInt(config.maxTotalCandidateBytes, 4 * 1024 * 1024));
+  const maxProcMemRegionBytes = Math.max(4096, positiveInt(config.maxProcMemRegionBytes, 256 * 1024));
+  const maxTotalProcMemBytes = Math.max(4096, positiveInt(config.maxTotalProcMemBytes, 8 * 1024 * 1024));
+  const procMemSection = config.includeProcMem
+    ? `
+# --- Optional bounded live /proc/*/mem scan (pass 1: [heap]; pass 2: anonymous rw-p and [stack]) ---
+PAGE_SIZE=$(getconf PAGESIZE 2>/dev/null || printf 4096)
+case "$PAGE_SIZE" in ''|*[!0-9]*|0) PAGE_SIZE=4096 ;; esac
+MEM_READ_BYTES=0
+MEM_EMIT_BYTES=0
+MEM_EMIT_CAP=524288
+scan_proc_mem_pass() {
+  pass_mode="$1"
+  for piddir in /proc/[0-9]*; do
+    [ -d "$piddir" ] || continue
+    [ "$MEM_READ_BYTES" -lt ${maxTotalProcMemBytes} ] || break
+    [ "$MEM_EMIT_BYTES" -lt "$MEM_EMIT_CAP" ] || break
+    pid=\${piddir#/proc/}
+    [ "$pid" != "$$" ] || continue
+    ppid=$(grep -m1 '^PPid:' "$piddir/status" 2>/dev/null | awk '{print $2}')
+    [ "$ppid" = "$$" ] && continue
+    [ -r "$piddir/maps" ] && [ -r "$piddir/mem" ] || continue
+    pname=$(grep -m1 '^Name:' "$piddir/status" 2>/dev/null | sed 's/^Name:[[:space:]]*//')
+    [ -n "$pname" ] || continue
+    while read -r range perms _ dev inode pathname; do
+      [ "$MEM_READ_BYTES" -lt ${maxTotalProcMemBytes} ] || break
+      [ "$MEM_EMIT_BYTES" -lt "$MEM_EMIT_CAP" ] || break
+      case "$perms" in r??p) ;; *) continue ;; esac
+      region_label=""
+      if [ "$pass_mode" = "heap" ]; then
+        [ "$pathname" = "[heap]" ] && region_label="heap"
+      else
+        case "$pathname" in
+          "[stack]"|"[stack:"*"]") region_label="stack" ;;
+          "")
+            if [ "$perms" = "rw-p" ] && [ "$dev" = "00:00" ] && [ "$inode" = "0" ]; then
+              region_label="anon"
+            fi
+            ;;
+        esac
+      fi
+      [ -n "$region_label" ] || continue
+      start_hex=\${range%-*}
+      end_hex=\${range#*-}
+      case "$start_hex" in ''|*[!0-9a-fA-F]*) continue ;; esac
+      case "$end_hex" in ''|*[!0-9a-fA-F]*) continue ;; esac
+      start_addr=$((0x$start_hex))
+      end_addr=$((0x$end_hex))
+      region_len=$((end_addr - start_addr))
+      [ "$region_len" -gt 0 ] || continue
+      read_len=$region_len
+      [ "$read_len" -gt ${maxProcMemRegionBytes} ] && read_len=${maxProcMemRegionBytes}
+      [ $((MEM_READ_BYTES + read_len)) -le ${maxTotalProcMemBytes} ] || read_len=$((${maxTotalProcMemBytes} - MEM_READ_BYTES))
+      [ "$read_len" -gt 0 ] || break
+      skip_pages=$((start_addr / PAGE_SIZE))
+      read_pages=$(((read_len + PAGE_SIZE - 1) / PAGE_SIZE))
+      [ "$skip_pages" -ge 0 ] && [ "$read_pages" -gt 0 ] || continue
+      MEM_READ_BYTES=$((MEM_READ_BYTES + read_len))
+      extracted=$(dd if="$piddir/mem" bs="$PAGE_SIZE" skip="$skip_pages" count="$read_pages" 2>/dev/null | tr -c '\\040-\\176' '\\012' | awk 'length >= 12 && length <= 4096 && !seen[$0]++' | head -c 32768)
+      [ -n "$extracted" ] || continue
+      ext_len=$(printf '%s' "$extracted" | wc -c | tr -d ' ')
+      case "$ext_len" in ''|*[!0-9]*|0) continue ;; esac
+      [ $((MEM_EMIT_BYTES + ext_len)) -le "$MEM_EMIT_CAP" ] || continue
+      mem_blob=$(printf '%s' "$extracted" | blob)
+      case "$mem_blob" in
+        b64:|hex:|'') ;;
+        *)
+          MEM_EMIT_BYTES=$((MEM_EMIT_BYTES + ext_len))
+          echo "PS|SECCAND|proc-mem|$pid|$(enc "$pname")|$(enc "$region_label")|$mem_blob"
+          ;;
+      esac
+    done < "$piddir/maps"
+  done
+}
+scan_proc_mem_pass heap
+scan_proc_mem_pass other
+`
+    : "";
   const pruneTerms = config.ignoreGlobs
     .map((glob) => `-path ${shQuote(glob)}`)
     .join(" -o ");
@@ -125,7 +202,7 @@ for piddir in /proc/[0-9]*; do
   exe=$(readlink "$piddir/exe" 2>/dev/null || printf '')
   cmd=''
   if [ -r "$piddir/cmdline" ]; then
-    cmd=$( { tr '\\0' ' ' < "$piddir/cmdline"; } 2>/dev/null | head -c 400 )
+    cmd=$( { tr '\\0' ' ' < "$piddir/cmdline"; } 2>/dev/null | head -c 1024 )
   fi
   [ -z "$name" ] && continue
   echo "PS|PROC|$pid|$(enc "$name")|\${uid:-0}|$rss|$(enc "$exe")|$(enc "$cmd")"
@@ -139,7 +216,7 @@ for piddir in /proc/[0-9]*; do
     esac
   fi
 done
-
+${procMemSection}
 # --- Listening sockets from /proc/net ---
 parse_proc_net() {
   proto="$1"

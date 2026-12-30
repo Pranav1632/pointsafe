@@ -13,19 +13,21 @@ PointSafe boots Virtax Points inside strictly air-gapped (`egress: false`) ephem
 
 The `Virtax Live KVM Proof` workflow installs a real single-node Virtax cluster on a GitHub Actions `ubuntu-26.04` KVM runner, captures clean and mutated Alpine Points, runs PointSafe air-gapped inspection, checks every report format for raw canary secrets, and verifies zero leftover VMs/disks. The badges above always show the latest `main` status for both workflows.
 
-Recorded receipt from baseline run [`52687209743`](https://github.com/Pranav1632/pointsafe/actions/runs/52687209743) (commit `fcb48e6`, also `CI` run `52687209696` — both green):
+Recorded receipt from latest live KVM run [`52703188518`](https://github.com/Pranav1632/pointsafe/actions/runs/52703188518) (commit `58e47cc`, also `CI` run [`52703188663`](https://github.com/Pranav1632/pointsafe/actions/runs/52703188663) — both green; prior baseline run `52687209743` on `fcb48e6` completed in 2560 ms):
 
 | Metric | Measured live result |
 | --- | --- |
-| Inspection wall time | 2560 ms |
-| Clone boot | 174 ms baseline / 169 ms target |
-| Collector run | 2251 ms baseline / 2271 ms target |
+| Inspection wall time | 3045 ms |
+| Clone boot | 219 ms baseline / 206 ms target |
+| Collector run | 2625 ms baseline / 2691 ms target |
 | Air gap | `egress: false`, `dnsBlocked=true`, `outboundBlocked=true` |
 | PointScan findings | 8 total: 3 critical, 3 high, 2 medium |
 | Live-only secret detection | `RUNTIME_API_KEY` found in `/proc/10(sh)/environ` and `/proc/12(nc)/environ` (missed by disk-only scanners) |
 | PointDiff drift | 15 changes: +4 files, ~1 file, new `tcp6 :::9099` port, SUID `/usr/local/bin/ps-rogue`, new cron file, +5 env keys |
 | Raw canary leaks | **0** across `text`, `json`, `markdown`, `html`, `sarif` (5 canary secrets checked) |
-| Leftover resources | machines `0 -> 0`, disks `2 -> 2` (the 2 source Point disks are untouched) |
+| Leftover resources | `vx machine list`: `No machines.`, `vx disk list`: `No disks.` (1 copied disk removed per clone, `disksLeft=[]`) |
+
+> **P1 updates prepared locally (pending next live KVM push):** opt-in `--include-proc-mem` bounded live `/proc/PID/mem` scanning (`[heap]` first, then anonymous `rw-p` and `[stack]`, verified in WSL2 against a heap-only `awk` secret with 0 `environ`/`cmdline` hits), single-file interactive HTML report (tabs, live search, severity/source filters, copy buttons, zero CDN deps), and `runner.ts` / `diff/engine.ts` / `collect.ts` edge-case fixes.
 
 ## Measured local verification
 
@@ -119,6 +121,7 @@ Options:
   --fail-on <low|medium|high|critical>       Exit 1 if findings meet threshold
   --fail-on-new-port                         Exit 1 if PointDiff sees a new listening port
   --fail-on-new-suid                         Exit 1 if PointDiff sees a new SUID/SGID binary
+  --include-proc-mem                         Scan bounded live /proc/*/mem regions (heap, stack, anon)
   --network <name>                           Inspection network name (default: pointsafe-airgap)
   --keep                                     Keep temporary clone VM for manual inspection
   --help                                     Show help
@@ -136,6 +139,9 @@ Options:
 | `maxFileBytes` | `128 KiB` per candidate file |
 | `maxFiles` | `2500` files enumerated per clone |
 | `maxTotalCandidateBytes` | `4 MiB` total raw candidate bytes per clone |
+| `includeProcMem` | `false` (enable via `--include-proc-mem`) |
+| `maxProcMemRegionBytes` | `256 KiB` per `/proc/PID/mem` region |
+| `maxTotalProcMemBytes` | `8 MiB` total raw `/proc/PID/mem` bytes per clone (`[heap]` prioritized first) |
 | `execTimeoutSeconds` | `60` |
 | `ignoreGlobs` | `/proc/*`, `/sys/*`, `/dev/*`, `*/node_modules/*`, `*/.git/objects/*`, `/var/cache/*`, `/tmp/*` |
 | `inspectNetworkName` | `pointsafe-airgap` |
