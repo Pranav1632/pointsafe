@@ -21,7 +21,7 @@ import { renderSarif } from "./report/sarif.js";
 import { renderText } from "./report/text.js";
 import { scanPointState } from "./scan/engine.js";
 import { sanitizeInline } from "./scan/redact.js";
-import { ensureInspectionNetwork, removeInspectionNetworkIfEmpty } from "./virtax/network.js";
+import { createPerCloneNetwork, removeInspectionNetworkIfEmpty } from "./virtax/network.js";
 import { bootAirGappedClone, cleanupCloneWithSweep } from "./virtax/runner.js";
 
 export interface RunOptions {
@@ -36,16 +36,20 @@ async function inspectOnePoint(
   client: Client,
   pointId: string,
   role: "baseline" | "target",
-  network: Awaited<ReturnType<typeof ensureInspectionNetwork>>["network"],
+  networkName: string,
   config: PointSafeConfig,
   signal?: AbortSignal,
 ) {
-  const clone = await bootAirGappedClone(client, pointId, network, {
-    label: role,
-    ...(signal ? { signal } : {}),
-  });
+  // Isolate every clone on its own private Virtax network so parallel baseline and target clones
+  // can never reach each other even if the target Point contains hostile software.
+  const { network, created: createdNet } = await createPerCloneNetwork(client, networkName, role);
+  let clone: Awaited<ReturnType<typeof bootAirGappedClone>> | undefined;
   let collectMs = 0;
   try {
+    clone = await bootAirGappedClone(client, pointId, network, {
+      label: role,
+      ...(signal ? { signal } : {}),
+    });
     const collected = await collectFromClone(client, clone.machine, clone.point.id, config, signal);
     collectMs = collected.durationMs;
     const timing: PointTiming = {
@@ -63,10 +67,14 @@ async function inspectOnePoint(
     };
     return { collected, timing };
   } catch (err) {
-    if (!config.keep) {
+    if (clone && !config.keep) {
       await cleanupCloneWithSweep(client, clone).catch(() => {});
     }
     throw err;
+  } finally {
+    if (createdNet && !config.keep) {
+      await removeInspectionNetworkIfEmpty(client, network);
+    }
   }
 }
 
@@ -80,7 +88,6 @@ export async function runPointSafe(client: Client, opts: RunOptions): Promise<Po
   const config: PointSafeConfig = { ...DEFAULT_CONFIG, ...opts.config };
   const started = performance.now();
   const warnings: string[] = [];
-  const { network, created: createdNet } = await ensureInspectionNetwork(client, config.inspectNetworkName);
 
   const internal = new AbortController();
   const onExternalAbort = () => internal.abort(opts.signal?.reason ?? new Error("Inspection aborted."));
@@ -97,9 +104,9 @@ export async function runPointSafe(client: Client, opts: RunOptions): Promise<Po
       role: "baseline" | "target",
     ): Promise<Awaited<ReturnType<typeof inspectOnePoint>>> => {
       try {
-        return await inspectOnePoint(client, pointId, role, network, config, signal);
+        return await inspectOnePoint(client, pointId, role, config.inspectNetworkName, config, signal);
       } catch (err) {
-        // Abort the sibling clone so it cleans up immediately instead of holding the network.
+        // Abort the sibling clone so it cleans up immediately instead of lingering.
         internal.abort(err);
         throw err;
       }
@@ -109,7 +116,7 @@ export async function runPointSafe(client: Client, opts: RunOptions): Promise<Po
       needBaseline && opts.baselinePointId ? guarded(opts.baselinePointId, "baseline") : Promise.resolve(undefined);
     const targetTask = guarded(opts.targetPointId, "target");
 
-    // Wait for BOTH clones to finish and clean up before throwing a failure or removing the network.
+    // Wait for BOTH clones to finish and clean up before throwing a failure.
     const settled = await Promise.allSettled([baselineTask, targetTask]);
     const [baselineSettled, targetSettled] = settled;
     if (baselineSettled.status === "rejected") throw baselineSettled.reason;
@@ -150,9 +157,6 @@ export async function runPointSafe(client: Client, opts: RunOptions): Promise<Po
     });
   } finally {
     if (opts.signal) opts.signal.removeEventListener("abort", onExternalAbort);
-    if (createdNet && !config.keep) {
-      await removeInspectionNetworkIfEmpty(client, network);
-    }
   }
 }
 
@@ -173,7 +177,7 @@ export function formatReport(report: PointSafeReport, format: OutputFormat): str
 }
 
 function usage(): string {
-  return `PointSafe 0.1.0 â€” Security & live state inspection for Virtax Points
+  return `PointSafe 0.1.0 — Security & live state inspection for Virtax Points
 
 Usage:
   pointsafe diff <baseline-point> <target-point> [options]

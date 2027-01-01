@@ -1,8 +1,32 @@
+import { randomBytes } from "node:crypto";
 import type { Client, Network } from "virtax";
 
 export const POINTSAFE_LABEL_KEY = "pointsafe/role";
 
 const AIRGAP_LABELS = { [POINTSAFE_LABEL_KEY]: "airgap" };
+
+/**
+ * Creates a unique private Virtax network dedicated to a single inspection clone so parallel
+ * baseline and target clones can never communicate with each other over a shared network.
+ */
+export async function createPerCloneNetwork(
+  client: Client,
+  baseName: string,
+  role: "baseline" | "target",
+  runId: string = randomBytes(4).toString("hex"),
+): Promise<{ network: Network; created: boolean }> {
+  const safeBase = baseName.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 40) || "pointsafe-airgap";
+  const name = `${safeBase}-${role}-${runId}`;
+  const network = await client.network.create({
+    name,
+    labels: {
+      ...AIRGAP_LABELS,
+      "pointsafe/run": runId,
+      "pointsafe/clone-role": role,
+    },
+  });
+  return { network, created: true };
+}
 
 function failureCode(err: unknown): string | undefined {
   if (err && typeof err === "object" && "failure" in err) {

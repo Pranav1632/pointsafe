@@ -43,6 +43,15 @@ function isOciPoint(point: Point): point is OciPoint {
   return point.kind === "oci";
 }
 
+/**
+ * Verifies against the control-plane machine record that every attached network device
+ * actually reports `egress === false`. Zero-net VMs have no network egress path.
+ */
+export function verifyCloneEgressDisabled(machine: OciMachine): boolean {
+  const netDevices = machine.devices.filter((d) => d.kind === "net");
+  return netDevices.every((d) => d.kind === "net" && d.egress === false);
+}
+
 function failureCode(err: unknown): string | undefined {
   if (err && typeof err === "object" && "failure" in err) {
     const failure = (err as { failure?: { code?: unknown } }).failure;
@@ -237,7 +246,7 @@ export async function bootAirGappedClone(
       runId,
       bootDurationMs,
       airGap: {
-        egressConfiguredFalse: true,
+        egressConfiguredFalse: verifyCloneEgressDisabled(machine),
         networkId: network.id,
       },
     };

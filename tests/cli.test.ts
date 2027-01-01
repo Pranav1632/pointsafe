@@ -232,9 +232,10 @@ describe("PointSafe runPointSafe guards and abort cleanup", () => {
       assert.equal((await client.machine.list()).length, machinesBefore, "clone must be removed after abort");
       assert.equal((await client.disk.list()).length, disksBefore, "copied disks must be removed after abort");
       const remaining = await client.network.list({ labels: { "pointsafe/role": "airgap" } });
-      assert.ok(
-        !remaining.some((n) => n.name === "abort-airgap-net"),
-        "newly created inspection network must be removed after abort",
+      assert.equal(
+        remaining.length,
+        0,
+        "per-clone inspection network must be removed after abort",
       );
       assert.ok(rmCalls >= 1, "collector cleanup rm -f must still run after abort");
     } finally {

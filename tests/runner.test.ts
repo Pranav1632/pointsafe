@@ -125,12 +125,19 @@ describe("PointSafe end-to-end (virtax/testing wire-level fake)", () => {
       assert.equal(report.diff.authorizedKeysDelta, 1);
       assert.equal(report.diff.summary.hasRiskyDrift, true);
 
-      // Every clone used egress: false and cleaned up cleanly.
+      // Every clone used its own isolated private network with egress: false and cleaned up cleanly.
+      const networkIds = new Set(report.timings.map((t) => t.airGap.networkId));
+      assert.equal(networkIds.size, 2, "baseline and target clones must NEVER share the same network");
       for (const t of report.timings) {
         assert.equal(t.airGap.egressConfiguredFalse, true);
         assert.equal(t.cleanup.machineRemoved, true);
         assert.equal(t.cleanup.disksLeft.length, 0);
       }
+      assert.equal(
+        (await client.network.list({ labels: { "pointsafe/role": "airgap" } })).length,
+        0,
+        "both per-clone air-gap networks must be removed after inspection",
+      );
 
       // Verify zero leaked ephemeral VMs/disks and untouched Points.
       assert.equal((await client.machine.list()).length, machinesBefore);

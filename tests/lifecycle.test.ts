@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { connect, type Client, type Machine, type OciMachine, type OciPoint } from "virtax";
 import { control, Failed, type Control } from "virtax/testing";
-import { bootAirGappedClone, cleanupClone, cleanupCloneWithSweep } from "../src/virtax/runner.js";
+import { bootAirGappedClone, cleanupClone, cleanupCloneWithSweep, verifyCloneEgressDisabled } from "../src/virtax/runner.js";
 import {
+  createPerCloneNetwork,
   ensureInspectionNetwork,
   POINTSAFE_LABEL_KEY,
   removeInspectionNetworkIfEmpty,
@@ -474,6 +475,46 @@ describe("PointSafe Virtax lifecycle hardening (wire-level fake)", () => {
       if (!("arrived" in m)) throw new Error("seed VM failed");
       assert.equal(await removeInspectionNetworkIfEmpty(client, busy), false);
       assert.ok(maps(fake).networks.has(busy.id), "busy network must stay");
+    } finally {
+      await client.close();
+      await fake.close();
+    }
+  });
+
+  it("isolates baseline and target on distinct per-clone networks and reads back real egress state", async () => {
+    const fake = await control();
+    const client = await connect({ endpoint: "http://127.0.0.1:1", apiKey: "vxk_fake_test_key" });
+    try {
+      const baseNet = await createPerCloneNetwork(client, "ps-iso", "baseline");
+      const targetNet = await createPerCloneNetwork(client, "ps-iso", "target");
+      assert.notEqual(baseNet.network.id, targetNet.network.id);
+      assert.notEqual(baseNet.network.name, targetNet.network.name);
+      assert.equal(baseNet.network.labels?.[POINTSAFE_LABEL_KEY], "airgap");
+      assert.equal(targetNet.network.labels?.[POINTSAFE_LABEL_KEY], "airgap");
+
+      const boot = await client.image.oci("docker.io/library/alpine:3.21", { name: "egress-boot-1" });
+      const openVm = await client.machine.create(
+        {
+          name: "open-vm",
+          from: boot,
+          devices: [client.machine.device.net({ name: "eth0", network: baseNet.network, egress: true })],
+        },
+        { wait: true },
+      );
+      if (!("arrived" in openVm)) throw new Error("open VM failed");
+      assert.equal(verifyCloneEgressDisabled(openVm.arrived as OciMachine), false, "egress: true must report false");
+
+      const boot2 = await client.image.oci("docker.io/library/alpine:3.21", { name: "egress-boot-2" });
+      const airVm = await client.machine.create(
+        {
+          name: "air-vm",
+          from: boot2,
+          devices: [client.machine.device.net({ name: "eth0", network: targetNet.network, egress: false })],
+        },
+        { wait: true },
+      );
+      if (!("arrived" in airVm)) throw new Error("air VM failed");
+      assert.equal(verifyCloneEgressDisabled(airVm.arrived as OciMachine), true, "egress: false must report true");
     } finally {
       await client.close();
       await fake.close();
