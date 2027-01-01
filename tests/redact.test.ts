@@ -155,4 +155,25 @@ describe("redact helpers", () => {
     assert.equal(isLikelyGenericSecret("2027-01-01T18:55:48.000Z"), false);
     assert.equal(isLikelyGenericSecret("Abc123Abc123Abc123Abc123Abc123"), false);
   });
+
+  it("does not mangle prose after bare bearer/basic/token while still redacting auth credentials", () => {
+    const prose = "GitHub personal access or OAuth token detected. Basic authentication required. Token Expired.";
+    assert.equal(redactText(prose), prose);
+
+    const lowerAuth = "Authorization: Token mysecretlowercase";
+    const lowerAuthOut = redactText(lowerAuth);
+    assert.ok(!lowerAuthOut.includes("mysecretlowercase"), `leaked lowercase explicit auth header: ${lowerAuthOut}`);
+    assert.ok(lowerAuthOut.includes("****"));
+
+    const jsonProxyAuth = '{"Proxy-Authorization": "Bearer supersecretvalue"}';
+    const jsonProxyAuthOut = redactText(jsonProxyAuth);
+    assert.ok(!jsonProxyAuthOut.includes("supersecretvalue"), `leaked JSON Proxy-Authorization: ${jsonProxyAuthOut}`);
+
+    const bareMixed = "token credentials bearer abcdef12345 and Token sk_live_9x8K7m6P";
+    const bareMixedOut = redactText(bareMixed);
+    assert.ok(bareMixedOut.includes("token credentials"), "prose words preserved");
+    assert.ok(!bareMixedOut.includes("abcdef12345"), `leaked chained bare bearer: ${bareMixedOut}`);
+    assert.ok(!bareMixedOut.includes("sk_live_9x8K7m6P"), `leaked bare Token credential: ${bareMixedOut}`);
+    assert.ok(redactText("token ........") === "token ........", "punctuation-only token left untouched");
+  });
 });

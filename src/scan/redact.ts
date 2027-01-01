@@ -123,9 +123,36 @@ function scrubSensitiveAssignments(input: string): string {
 const URL_CREDENTIAL_RE = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/'"]{1,128}:)([^\s@/'"]{1,256})(@)/gi;
 const CLI_FLAG_RE =
   /(--(?:password|passwd|token|api[-_]?key|secret|auth[-_]?token|access[-_]?key)(?:=|\s+))(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s'"]{1,512}))/gi;
-// Authorization credentials can contain arbitrary opaque punctuation (e.g. `$`, `&`, `!`), so
-// accept any non-whitespace/non-quote run after the scheme rather than a narrow base64 charset.
-const AUTH_HEADER_RE = /\b(Bearer|Basic|Token)(\s+)([^\s"'<>]{8,512})/gi;
+// Explicit Authorization / Proxy-Authorization headers: always scrub any 8..512-char value, even pure lowercase.
+const EXPLICIT_AUTH_HEADER_RE =
+  /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)([^\s"'<>]{8,512})/gi;
+// Bare scheme tokens (without an Authorization header) still scrub credential-shaped values while
+// leaving ordinary English prose like "OAuth token detected." or "Basic authentication" intact.
+const BARE_AUTH_SCHEME_RE = /\b(Bearer|Basic|Token)(\s+)([^\s"'<>]{8,512})/gi;
+
+function scrubBareAuthSchemes(input: string): string {
+  const re = withFlags(BARE_AUTH_SCHEME_RE, "gd");
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(input)) !== null) {
+    const scheme = m[1] ?? "";
+    const value = m[3] ?? "";
+    const core = value.replace(/[.,;:!?]+$/, "");
+    // Skip ordinary single-word prose (`detected.`, `authentication`, `Expired.`) and already-masked text.
+    // Rewind past only the scheme word so chains like `token credentials bearer abc12345` still match later.
+    if (!value || value.includes("****") || !core || /^[A-Za-z][a-z]*$/.test(core)) {
+      re.lastIndex = Math.max(m.index + 1, m.index + scheme.length);
+      continue;
+    }
+    const indices = (m as unknown as { indices?: readonly ([number, number] | undefined)[] }).indices;
+    const range = indices?.[3];
+    if (!range) continue;
+    out += input.slice(last, range[0]) + maskSecret(value);
+    last = range[1];
+  }
+  return out + input.slice(last);
+}
 // Handles standard PEM blocks, PGP `PRIVATE KEY BLOCK`, ENCRYPTED keys, etc.
 const PEM_BLOCK_RE =
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/gi;
@@ -153,7 +180,8 @@ export function redactText(input: string): string {
   out = scrubSensitiveAssignments(out);
   out = scrubMatches(out, URL_CREDENTIAL_RE, 2);
   out = scrubMatches(out, CLI_FLAG_RE, undefined, [2, 3, 4]);
-  out = scrubMatches(out, AUTH_HEADER_RE, 3);
+  out = scrubMatches(out, EXPLICIT_AUTH_HEADER_RE, 2);
+  out = scrubBareAuthSchemes(out);
   return out;
 }
 

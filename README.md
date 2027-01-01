@@ -15,16 +15,16 @@ PointSafe boots Virtax OCI Points inside isolated, ephemeral clones (each clone 
 
 [`Virtax Live KVM Proof`](https://github.com/Pranav1632/pointsafe/actions/workflows/virtax-live.yml) installs a real single-node Virtax cluster on a GitHub Actions `ubuntu-26.04` KVM runner, captures clean and mutated Alpine Points, runs PointSafe with `--include-proc-mem`, verifies zero raw canary leaks across all report formats, and checks zero leftover VMs/disks.
 
-Receipt from live KVM run [`52726206195`](https://github.com/Pranav1632/pointsafe/actions/runs/52726206195) (`2f5742e`):
+Receipt from live KVM run [`53145436033`](https://github.com/Pranav1632/pointsafe/actions/runs/53145436033) (`ba37e9d`):
 
 | Metric | Measured result |
 | --- | --- |
-| Total inspection wall | `3314 ms` (`194 ms` baseline boot / `187 ms` target boot) |
-| Air gap | `egress: false`, `dnsBlocked=true`, `outboundBlocked=true` |
+| Total inspection wall | `4071 ms` (`231 ms` baseline boot / `222 ms` target boot) |
+| Air gap | distinct per-clone networks (`net_927c07f58398d13047b8` / `net_e3b968b56c70c925793e`), `egress: false` read back, `dnsBlocked=true`, `outboundBlocked=true` |
 | PointScan findings | `9` (`3` critical, `4` high, `2` medium) |
-| Live env + RAM secrets | `RUNTIME_API_KEY` in `proc/*/environ`; heap-only `RAM_ONLY_API_KEY` in `proc:pid=12(awk)/mem:anon` (`Live****...8wT5`) |
+| Live env + RAM secrets | `RUNTIME_API_KEY` in `proc/*/environ` (`aa3ca580a95eab29`); heap-only `RAM_ONLY_API_KEY` in `proc:pid=12(awk)/mem:anon` (`Live****...8wT5`, `84f7c695c4db4f86`) |
 | PointDiff drift | `16` changes (+4 files, ~1 file, +3 procs, new `tcp6 :::9099`, SUID binary, cron file, +5 env keys) |
-| Raw canary leaks | **0** across all 13 artifacts / 6 canary secrets (`text`, `json`, `markdown`, `html`, `sarif`) |
+| Raw canary leaks | **0** across all 13 artifacts / 6 canary secrets (`text`, `json`, `markdown`, `html`, `sarif`, plus cluster/proof logs) |
 | Leftover resources | `machines 0 -> 0`, `disks 2 -> 2` (`No machines.`, `No disks.`) |
 
 ## Quick start
