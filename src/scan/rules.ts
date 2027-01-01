@@ -101,7 +101,7 @@ export const SECRET_RULES: readonly SecretRule[] = [
     id: "postgres-uri-password",
     title: "Database Connection URI with Credentials",
     severity: "high",
-    pattern: /\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s'"/]+:([^@\s'"]{6,})@[^\s'"]+)/gi,
+    pattern: /\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s'"/]+:([^@\s\r\n]{6,})@[^\s'"]+)/gi,
     valueGroup: 2,
     description: "Database URI embedding a plaintext password detected.",
   },

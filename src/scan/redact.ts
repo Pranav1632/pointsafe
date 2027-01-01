@@ -120,7 +120,7 @@ function scrubSensitiveAssignments(input: string): string {
   return out + input.slice(last);
 }
 
-const URL_CREDENTIAL_RE = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/'"]{1,128}:)([^\s@/'"]{1,256})(@)/gi;
+const URL_CREDENTIAL_RE = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]{1,128}:)([^\s@/\r\n]{1,256})(@)/gi;
 const CLI_FLAG_RE =
   /(--(?:password|passwd|token|api[-_]?key|secret|auth[-_]?token|access[-_]?key)(?:=|\s+))(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s'"]{1,512}))/gi;
 // Explicit Authorization / Proxy-Authorization headers: always scrub any 8..512-char value, even pure lowercase.
