@@ -77,7 +77,7 @@ async function main(): Promise<void> {
       [
         "sh",
         "-c",
-        "set -eu\nmkdir -p /app /etc /root/.ssh\nprintf 'mode=production\\nport=8080\\n' > /etc/app.conf\nprintf 'ok\\n' > /app/index.html\nchmod 644 /etc/hosts\n",
+        "set -eu\nmkdir -p /app /etc /root/.ssh\nprintf 'mode=production\\nport=8080\\n' > /etc/app.conf\nprintf 'policy=strict\\n' > /etc/ps-mode.conf\nchmod 644 /etc/ps-mode.conf /etc/hosts\nprintf 'ok\\n' > /app/index.html\n",
       ],
       { user: "0" },
     );
@@ -99,7 +99,7 @@ async function main(): Promise<void> {
       `printf '-----BEGIN RSA PRIVATE KEY-----\\n${FAKE_PEM_BODY}\\n-----END RSA PRIVATE KEY-----\\n' > /root/.ssh/id_ed25519`,
       `printf '-----BEGIN OPENSSH PRIVATE KEY-----\\n${FAKE_PEM_BODY}\\n-----END OPENSSH PRIVATE KEY-----\\n' > /root/.ssh/id_rsa_v2`,
       "chmod 600 /root/.ssh/id_ed25519 /root/.ssh/id_rsa_v2",
-      "chmod 666 /etc/hosts",
+      "chmod 666 /etc/hosts /etc/ps-mode.conf",
       "cp /bin/busybox /usr/local/bin/ps-rogue",
       "chmod 4755 /usr/local/bin/ps-rogue",
       "printf '* * * * * root true\\n' > /etc/cron.d/pointsafe-demo",
@@ -169,10 +169,14 @@ async function main(): Promise<void> {
     if (!report.diff || report.diff.listeningPorts.added.length < 1) {
       throw new Error("Expected PointDiff to detect added listening port 9099!");
     }
-    const hostsDrift = report.diff.files.modified.find((m) => m.path === "/etc/hosts");
-    if (!hostsDrift || hostsDrift.afterMode !== "666") {
-      throw new Error(`Expected PointDiff to flag /etc/hosts mode change to 666, got: ${JSON.stringify(hostsDrift)}`);
+    const modeDrift = report.diff.files.modified.find((m) => m.path === "/etc/ps-mode.conf");
+    if (!modeDrift || modeDrift.beforeMode !== "644" || modeDrift.afterMode !== "666") {
+      throw new Error(`Expected PointDiff to flag /etc/ps-mode.conf mode 644 -> 666, got: ${JSON.stringify(modeDrift)}`);
     }
+    const liveHostsDrift = report.diff.files.modified.find((m) => m.path === "/etc/hosts");
+    console.log(
+      `Live-clone /etc/hosts mode drift visible: ${liveHostsDrift ? `${liveHostsDrift.beforeMode}->${liveHostsDrift.afterMode}` : "reset by guest boot (caught by offline-disk Proof C)"}`,
+    );
     const liveNets = new Set(report.timings.map((t) => t.airGap.networkId));
     if (liveNets.size !== 2) throw new Error(`Expected 2 distinct per-clone networks, got ${liveNets.size}`);
     if (!report.timings.every((t) => t.airGap.egressConfiguredFalse)) {
