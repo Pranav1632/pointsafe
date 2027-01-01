@@ -1,7 +1,14 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { connect, type Client } from "virtax";
+import { askReportAgent } from "../agent/assistant.js";
+import {
+  AgentStore,
+  DEFAULT_AGENT_DB_PATH,
+  VALID_TRIAGE_STATUSES,
+  type FindingTriageStatus,
+} from "../agent/store.js";
 import { formatReport, runPointSafe } from "../cli.js";
 import { TOOL_VERSION, type OutputFormat, type Severity } from "../config.js";
 import {
@@ -19,7 +26,7 @@ const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const VALID_SEVERITIES = new Set<Severity>(["low", "medium", "high", "critical"]);
 const VALID_SOURCES = new Set<SecurityFinding["source"]>(["file", "proc-environ", "proc-cmdline", "proc-mem", "artifact"]);
 const VALID_OUTPUT_FORMATS = new Set<OutputFormat>(["text", "json", "markdown", "html", "sarif"]);
-const VALID_PROVIDERS = new Set<ExplainProvider>(["auto", "openai", "anthropic"]);
+const VALID_PROVIDERS = new Set<ExplainProvider>(["auto", "openai", "anthropic", "ollama"]);
 
 export interface JsonRpcRequest {
   readonly jsonrpc: "2.0";
@@ -50,7 +57,9 @@ export interface McpToolDefinition {
 export interface McpServerOptions {
   /** Optional root directory restricting all report read/write file paths (symlink-checked). */
   readonly allowedRoot?: string;
-  /** Disables outbound LLM calls in `pointsafe_explain_report` (default: allowed only when caller sets `llm: true`). */
+  /** Optional SQLite DB path for persistent contextual agent tools. */
+  readonly agentDbPath?: string;
+  /** Disables outbound LLM calls in explain and agent tools (default: allowed only when caller sets `llm: true`). */
   readonly allowLlm?: boolean;
   /** Injectable Virtax client factory for tests. */
   readonly createClient?: () => Promise<Client>;
@@ -79,8 +88,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         llm: { type: "boolean", description: "Opt in to sending the redacted report JSON to an LLM (default: false)." },
         provider: {
           type: "string",
-          enum: ["auto", "openai", "anthropic"],
-          description: "LLM provider when llm=true (default: auto).",
+          enum: ["auto", "openai", "anthropic", "ollama"],
+          description: "LLM provider when llm=true (default: auto; ollama is keyless localhost).",
         },
         model: { type: "string", description: "Optional model override when llm=true." },
         base_url: { type: "string", description: "Optional HTTPS (or localhost HTTP) API base URL when llm=true." },
@@ -184,6 +193,59 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
+  {
+    name: "pointsafe_agent_ask",
+    description:
+      "Ask PointSafe's persistent, SQLite-backed contextual report agent a question about a redacted report. Remembers multi-turn conversation context, cross-scan fingerprint history, and triage statuses. Offline by default.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["question"],
+      properties: {
+        question: { type: "string", description: "Security/triage question or command (e.g. 'mark PSF-009 as rotating')." },
+        report_path: { type: "string", description: "Optional report JSON path (relative to --root or absolute) to ingest before answering." },
+        report_id: { type: "string", description: "Optional already-ingested report ID or target point ID." },
+        session_id: { type: "string", description: "Optional persistent conversation session ID." },
+        llm: { type: "boolean", description: "Opt in to sending redacted context to an LLM (default: false)." },
+        provider: { type: "string", enum: ["auto", "openai", "anthropic", "ollama"], description: "LLM provider (default: auto)." },
+        model: { type: "string", description: "Optional model override when llm=true." },
+        base_url: { type: "string", description: "Optional HTTPS (or localhost HTTP) API base URL." },
+        response_format: { type: "string", enum: ["markdown", "json"], description: "Output format (default: markdown)." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "pointsafe_agent_history",
+    description:
+      "Inspect persistent SQLite agent memory: stored reports, conversation sessions, messages for a session, or cross-scan history for a credential fingerprint.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        session_id: { type: "string", description: "Optional session ID to fetch conversation history." },
+        fingerprint: { type: "string", description: "Optional SHA-256 fingerprint to inspect across all stored reports." },
+        response_format: { type: "string", enum: ["markdown", "json"], description: "Output format (default: markdown)." },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "pointsafe_agent_mark_finding",
+    description:
+      "Persistently update a credential fingerprint's triage status (open, rotating, accepted, or resolved) and optional note in SQLite so future scans and agent turns remember it.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["fingerprint", "status"],
+      properties: {
+        fingerprint: { type: "string", description: "16-hex SHA-256 credential fingerprint." },
+        status: { type: "string", enum: ["open", "rotating", "accepted", "resolved"], description: "Triage status." },
+        note: { type: "string", description: "Optional short operator note (e.g. ticket ID)." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -251,7 +313,7 @@ function rejectUnknownKeys(args: Record<string, unknown>, allowed: readonly stri
 function resolveOutputPath(filePath: string, allowedRoot?: string): string {
   const trimmed = filePath.trim();
   if (!trimmed || trimmed.includes("\0")) throw new Error("Invalid report_out path.");
-  const abs = resolve(trimmed);
+  const abs = allowedRoot && !isAbsolute(trimmed) ? resolve(allowedRoot, trimmed) : resolve(trimmed);
   if (allowedRoot) {
     const realRoot = realpathSync(resolve(allowedRoot));
     const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
@@ -357,7 +419,7 @@ async function handleToolCall(
       }
       const providerRaw = optionalString(args, "provider") ?? "auto";
       if (!VALID_PROVIDERS.has(providerRaw as ExplainProvider)) {
-        return toolError('Parameter "provider" must be auto, openai, or anthropic.');
+        return toolError('Parameter "provider" must be auto, openai, anthropic, or ollama.');
       }
       const model = optionalString(args, "model");
       const baseUrl = optionalString(args, "base_url");
@@ -538,6 +600,98 @@ async function handleToolCall(
         return toolSuccess(text, structured);
       } finally {
         await client.close();
+      }
+    }
+
+    if (name === "pointsafe_agent_ask") {
+      rejectUnknownKeys(args, ["question", "report_path", "report_id", "session_id", "llm", "provider", "model", "base_url", "response_format"]);
+      const question = requiredString(args, "question");
+      const reportPath = optionalString(args, "report_path");
+      const reportId = optionalString(args, "report_id");
+      const sessionId = optionalString(args, "session_id");
+      const llm = optionalBool(args, "llm", false);
+      if (llm && options.allowLlm === false) {
+        return toolError("LLM mode is disabled on this MCP server (--disable-llm). Re-run with llm=false for offline agent answers.");
+      }
+      const providerRaw = optionalString(args, "provider") ?? "auto";
+      if (!VALID_PROVIDERS.has(providerRaw as ExplainProvider)) {
+        return toolError('Parameter "provider" must be auto, openai, anthropic, or ollama.');
+      }
+      const model = optionalString(args, "model");
+      const baseUrl = optionalString(args, "base_url");
+      const fmt = optionalResponseFormat(args);
+      const dbPath =
+        options.agentDbPath ?? (options.allowedRoot ? join(resolve(options.allowedRoot), ".pointsafe", "agent.db") : DEFAULT_AGENT_DB_PATH);
+      const store = new AgentStore(dbPath);
+      try {
+        const report = reportPath ? loadReportFromFile(reportPath, options.allowedRoot) : undefined;
+        const result = await askReportAgent(store, {
+          question,
+          ...(report ? { report } : {}),
+          ...(reportId ? { reportId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          llm,
+          provider: providerRaw as ExplainProvider,
+          ...(model ? { model } : {}),
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.env ? { env: options.env } : {}),
+        });
+        const text =
+          fmt === "json"
+            ? JSON.stringify(result, null, 2)
+            : `${result.answer}\n\n_session=\`${result.sessionId}\` mode=\`${result.mode}\` intent=\`${result.intent}\` turns=${result.turnCount}_`;
+        return toolSuccess(text, result as unknown as Record<string, unknown>);
+      } finally {
+        store.close();
+      }
+    }
+
+    if (name === "pointsafe_agent_history") {
+      rejectUnknownKeys(args, ["session_id", "fingerprint", "response_format"]);
+      const sessionId = optionalString(args, "session_id");
+      const fingerprint = optionalString(args, "fingerprint");
+      const fmt = optionalResponseFormat(args);
+      const dbPath =
+        options.agentDbPath ?? (options.allowedRoot ? join(resolve(options.allowedRoot), ".pointsafe", "agent.db") : DEFAULT_AGENT_DB_PATH);
+      const store = new AgentStore(dbPath);
+      try {
+        const payload = {
+          reports: store.listReports(20),
+          sessions: store.listSessions(20),
+          statuses: store.listFindingStatuses(),
+          ...(sessionId ? { messages: store.getSessionMessages(sessionId, 100) } : {}),
+          ...(fingerprint ? { fingerprintHistory: store.findHistoryByFingerprint(fingerprint) } : {}),
+        };
+        const text =
+          fmt === "json"
+            ? JSON.stringify(payload, null, 2)
+            : `## PointSafe Agent Memory\n\n- **Stored reports:** ${payload.reports.length}\n- **Sessions:** ${payload.sessions.length}\n- **Triage statuses:** ${payload.statuses.length}`;
+        return toolSuccess(text, payload);
+      } finally {
+        store.close();
+      }
+    }
+
+    if (name === "pointsafe_agent_mark_finding") {
+      rejectUnknownKeys(args, ["fingerprint", "status", "note"]);
+      const fingerprint = requiredString(args, "fingerprint");
+      const statusRaw = requiredString(args, "status");
+      if (!VALID_TRIAGE_STATUSES.has(statusRaw as FindingTriageStatus)) {
+        return toolError('Parameter "status" must be open, rotating, accepted, or resolved.');
+      }
+      const note = optionalString(args, "note") ?? "";
+      const dbPath =
+        options.agentDbPath ?? (options.allowedRoot ? join(resolve(options.allowedRoot), ".pointsafe", "agent.db") : DEFAULT_AGENT_DB_PATH);
+      const store = new AgentStore(dbPath);
+      try {
+        const rec = store.setFindingStatus(fingerprint, statusRaw as FindingTriageStatus, note);
+        return toolSuccess(
+          `Updated \`${rec.fingerprint}\` -> **${rec.status}**${rec.note ? ` (${rec.note})` : ""}`,
+          rec as unknown as Record<string, unknown>,
+        );
+      } finally {
+        store.close();
       }
     }
 

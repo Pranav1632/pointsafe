@@ -75,7 +75,8 @@ export function renderText(report: PointSafeReport): string {
       lines.push(`  + SUID ${sanitizeInline(s)}`);
     }
     for (const m of d.files.modified) {
-      lines.push(`  ~ FILE ${sanitizeInline(m.path)} (${m.beforeSize}B -> ${m.afterSize}B)`);
+      const modePart = m.beforeMode !== m.afterMode ? ` mode ${sanitizeInline(m.beforeMode)}->${sanitizeInline(m.afterMode)}` : "";
+      lines.push(`  ~ FILE ${sanitizeInline(m.path)} (${m.beforeSize}B -> ${m.afterSize}B${modePart})`);
       if (m.unifiedDiff) {
         for (const dl of m.unifiedDiff.split("\n")) lines.push(`      ${sanitizeLine(dl)}`);
       }

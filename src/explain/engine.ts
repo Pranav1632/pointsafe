@@ -1,5 +1,5 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { resolve, sep } from "node:path";
+import { isAbsolute, resolve, sep } from "node:path";
 import { SEVERITY_RANK, type Severity } from "../config.js";
 import type { PointDiffResult } from "../diff/engine.js";
 import { computeRiskLevel, type PointSafeReport, type RiskLevel } from "../report/model.js";
@@ -7,7 +7,7 @@ import type { PointScanResult, SecurityFinding } from "../scan/engine.js";
 import { sanitizeBlock, sanitizeInline } from "../scan/redact.js";
 
 export type ExplainFormat = "text" | "markdown" | "json";
-export type ExplainProvider = "auto" | "openai" | "anthropic";
+export type ExplainProvider = "auto" | "openai" | "anthropic" | "ollama";
 export type RemediationPriority = "P0" | "P1" | "P2" | "P3";
 
 export interface ExposureGroup {
@@ -34,7 +34,7 @@ export interface RemediationItem {
 export interface ExplainResult {
   readonly schemaVersion: "1.0";
   readonly mode: "offline" | "llm";
-  readonly provider?: "openai" | "anthropic";
+  readonly provider?: "openai" | "anthropic" | "ollama";
   readonly model?: string;
   readonly targetPointId: string;
   readonly baselinePointId?: string;
@@ -117,7 +117,7 @@ export function resolveReportPath(filePath: string, allowedRoot?: string): strin
   if (!trimmed || trimmed.includes("\0")) {
     throw new Error("Invalid report path.");
   }
-  const abs = resolve(trimmed);
+  const abs = allowedRoot && !isAbsolute(trimmed) ? resolve(allowedRoot, trimmed) : resolve(trimmed);
   let realPath: string;
   try {
     realPath = realpathSync(abs);
@@ -843,15 +843,11 @@ export function buildRedactedLlmPayload(inputReport: PointSafeReport): string {
       : {}),
   };
   // Re-sanitize every string leaf via JSON.stringify's replacer (never regex-rewrite raw JSON syntax).
-  return JSON.stringify(
-    minimal,
-    (key, value: unknown) => {
-      if (typeof value !== "string") return value;
-      if (key === "unifiedDiff") return sanitizeBlock(value);
-      return sanitizeInline(value);
-    },
-    2,
-  );
+  return JSON.stringify(minimal, (key, value: unknown) => {
+    if (typeof value !== "string") return value;
+    if (key === "unifiedDiff") return sanitizeBlock(value);
+    return sanitizeInline(value);
+  });
 }
 
 /** Validates an LLM base URL: requires HTTPS (or HTTP loopback for local servers) and rejects credentials. */
@@ -876,9 +872,12 @@ export function validateLlmBaseUrl(rawUrl: string): string {
 function resolveProvider(
   requested: ExplainProvider,
   env: Readonly<Record<string, string | undefined>>,
-): { provider: "openai" | "anthropic"; apiKey: string } {
+): { provider: "openai" | "anthropic" | "ollama"; apiKey: string } {
   const openaiKey = env["OPENAI_API_KEY"]?.trim();
   const anthropicKey = env["ANTHROPIC_API_KEY"]?.trim();
+  if (requested === "ollama") {
+    return { provider: "ollama", apiKey: env["OLLAMA_API_KEY"]?.trim() ?? "" };
+  }
   if (requested === "openai") {
     if (!openaiKey) throw new Error("LLM mode (--provider openai) requires OPENAI_API_KEY. Omit --llm for offline triage.");
     return { provider: "openai", apiKey: openaiKey };
@@ -892,7 +891,7 @@ function resolveProvider(
   if (openaiKey) return { provider: "openai", apiKey: openaiKey };
   if (anthropicKey) return { provider: "anthropic", apiKey: anthropicKey };
   throw new Error(
-    "LLM mode (--llm) requires OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment. Omit --llm for offline triage.",
+    "LLM mode (--llm) requires OPENAI_API_KEY, ANTHROPIC_API_KEY, or --provider ollama. Omit --llm for offline triage.",
   );
 }
 
@@ -923,22 +922,24 @@ export async function explainReport(inputReport: PointSafeReport, options: Expla
   const env = options.env ?? process.env;
   const fetchFn = options.fetchImpl ?? fetch;
   const { provider, apiKey } = resolveProvider(options.provider ?? "auto", env);
-  const timeoutMs = Math.max(1000, Math.min(120_000, options.timeoutMs ?? 30_000));
+  const timeoutMs = Math.max(1000, Math.min(120_000, options.timeoutMs ?? (provider === "ollama" ? 60_000 : 30_000)));
   const payload = buildRedactedLlmPayload(inputReport);
   const signal = combinedSignal(timeoutMs, options.signal);
 
-  if (provider === "openai") {
-    const baseUrl = validateLlmBaseUrl(options.baseUrl ?? DEFAULT_OPENAI_BASE);
-    const model = sanitizeInline(options.model ?? DEFAULT_OPENAI_MODEL) || DEFAULT_OPENAI_MODEL;
+  if (provider === "openai" || provider === "ollama") {
+    const defaultBase = provider === "ollama" ? "http://127.0.0.1:11434/v1" : DEFAULT_OPENAI_BASE;
+    const defaultModel = provider === "ollama" ? "llama3.2" : DEFAULT_OPENAI_MODEL;
+    const baseUrl = validateLlmBaseUrl(options.baseUrl ?? defaultBase);
+    const model = sanitizeInline(options.model ?? defaultModel) || defaultModel;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
     const res = await fetchFn(`${baseUrl}/chat/completions`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers,
       body: JSON.stringify({
         model,
         temperature: 0.1,
+        max_tokens: provider === "ollama" ? 512 : 1024,
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
           { role: "user", content: `Analyze this redacted PointSafe report JSON:\n\n${payload}` },
@@ -948,7 +949,7 @@ export async function explainReport(inputReport: PointSafeReport, options: Expla
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
-      throw new Error(`OpenAI request failed (HTTP ${res.status}): ${sanitizeHttpError(res.status, errBody, apiKey)}`);
+      throw new Error(`${provider} request failed (HTTP ${res.status}): ${sanitizeHttpError(res.status, errBody, apiKey)}`);
     }
     const json = (await res.json()) as unknown;
     const content =
@@ -960,14 +961,15 @@ export async function explainReport(inputReport: PointSafeReport, options: Expla
         ? json["choices"][0]["message"]["content"]
         : "";
     if (!content.trim()) {
-      throw new Error("OpenAI response did not contain message content.");
+      throw new Error(`${provider} response did not contain message content.`);
     }
+    const cleaned = apiKey.length >= 4 ? content.replaceAll(apiKey, "[REDACTED]") : content;
     return {
       ...base,
       mode: "llm",
-      provider: "openai",
+      provider,
       model,
-      llmNarrative: sanitizeBlock(content.replaceAll(apiKey, "[REDACTED]")).trim(),
+      llmNarrative: sanitizeBlock(cleaned).trim(),
     };
   }
 

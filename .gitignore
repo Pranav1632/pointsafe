@@ -2,6 +2,7 @@ node_modules/
 dist/
 reports/
 .virtax-state/
+.pointsafe/
 .env
 .env.*
 *.log

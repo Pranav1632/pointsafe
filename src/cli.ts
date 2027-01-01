@@ -2,6 +2,13 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { connect, type Client } from "virtax";
+import { askReportAgent } from "./agent/assistant.js";
+import {
+  AgentStore,
+  DEFAULT_AGENT_DB_PATH,
+  VALID_TRIAGE_STATUSES,
+  type FindingTriageStatus,
+} from "./agent/store.js";
 import { collectFromClone } from "./collector/collect.js";
 import { DEFAULT_CONFIG, type OutputFormat, type PointSafeConfig, type Severity } from "./config.js";
 import { diffPoints } from "./diff/engine.js";
@@ -192,7 +199,11 @@ Usage:
   pointsafe scan <point-id> [options]
   pointsafe inspect <target-point> [--baseline <baseline-point>] [options]
   pointsafe explain <report.json> [--format text|markdown|json] [--llm] [options]
-  pointsafe mcp [--root <dir>] [--disable-llm]
+  pointsafe agent ingest <report.json> [--db <path>]
+  pointsafe agent ask <question> [--report <report.json|id>] [--session <id>] [--db <path>] [--llm] [--format text|json]
+  pointsafe agent history [--session <id>] [--db <path>] [--format text|json]
+  pointsafe agent status <fingerprint> <open|rotating|accepted|resolved> [--note <text>] [--db <path>]
+  pointsafe mcp [--root <dir>] [--db <path>] [--disable-llm]
 
 Options:
   --format <text|json|markdown|html|sarif>   Output format (default: text)
@@ -205,12 +216,16 @@ Options:
   --inspector-image <ref>                    Trusted OCI image for --offline-disk (default: docker.io/library/alpine:3.21)
   --network <name>                           Inspection network name (default: pointsafe-airgap)
   --keep                                     Keep temporary clone VM for manual inspection
-  --llm                                      (explain) Send redacted report JSON to configured LLM
-  --provider <auto|openai|anthropic>         (explain) LLM provider (default: auto)
-  --model <name>                             (explain) Override LLM model name
-  --base-url <url>                           (explain) Override HTTPS (or localhost HTTP) API base URL
+  --llm                                      (explain/agent) Send redacted report JSON to configured LLM
+  --provider <auto|openai|anthropic|ollama>  (explain/agent) LLM provider (default: auto; ollama is keyless localhost)
+  --model <name>                             (explain/agent) Override LLM model name
+  --base-url <url>                           (explain/agent) Override HTTPS (or localhost HTTP) API base URL
+  --db <path>                                (agent/mcp) SQLite database path (default: .pointsafe/agent.db)
+  --report <path|id>                         (agent) Report JSON file or stored report ID
+  --session <id>                             (agent) Persistent conversation session ID
+  --note <text>                              (agent status) Optional triage note
   --root <dir>                               (mcp) Restrict report read/write paths to this directory
-  --disable-llm                              (mcp) Disallow llm=true calls in pointsafe_explain_report
+  --disable-llm                              (mcp) Disallow llm=true calls in explain/agent tools
   --help                                     Show help
 
 Environment:
@@ -239,6 +254,10 @@ export interface ParsedArgs {
   model?: string;
   baseUrl?: string;
   root?: string;
+  dbPath?: string;
+  reportRef?: string;
+  sessionId?: string;
+  note?: string;
   disableLlm: boolean;
   help: boolean;
 }
@@ -276,6 +295,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let model: string | undefined;
   let baseUrl: string | undefined;
   let root: string | undefined;
+  let dbPath: string | undefined;
+  let reportRef: string | undefined;
+  let sessionId: string | undefined;
+  let note: string | undefined;
   let disableLlm = false;
   let help = false;
 
@@ -330,8 +353,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     } else if (arg === "--provider" || arg.startsWith("--provider=")) {
       const taken = takeValue(argv, i, "--provider");
       const p = taken.value;
-      if (!["auto", "openai", "anthropic"].includes(p)) {
-        throw new Error(`Invalid --provider "${sanitizeInline(p)}". Use auto, openai, or anthropic.`);
+      if (!["auto", "openai", "anthropic", "ollama"].includes(p)) {
+        throw new Error(`Invalid --provider "${sanitizeInline(p)}". Use auto, openai, anthropic, or ollama.`);
       }
       provider = p as ExplainProvider;
       i = taken.next;
@@ -346,6 +369,22 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     } else if (arg === "--root" || arg.startsWith("--root=")) {
       const taken = takeValue(argv, i, "--root");
       root = taken.value;
+      i = taken.next;
+    } else if (arg === "--db" || arg.startsWith("--db=")) {
+      const taken = takeValue(argv, i, "--db");
+      dbPath = taken.value;
+      i = taken.next;
+    } else if (arg === "--report" || arg.startsWith("--report=")) {
+      const taken = takeValue(argv, i, "--report");
+      reportRef = taken.value;
+      i = taken.next;
+    } else if (arg === "--session" || arg.startsWith("--session=")) {
+      const taken = takeValue(argv, i, "--session");
+      sessionId = taken.value;
+      i = taken.next;
+    } else if (arg === "--note" || arg.startsWith("--note=")) {
+      const taken = takeValue(argv, i, "--note");
+      note = taken.value;
       i = taken.next;
     } else if (arg === "--disable-llm") {
       disableLlm = true;
@@ -377,6 +416,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     model,
     baseUrl,
     root,
+    dbPath,
+    reportRef,
+    sessionId,
+    note,
     disableLlm,
     help,
   };
@@ -453,7 +496,7 @@ export function resolveInvocation(parsed: ParsedArgs): Invocation {
     }
     throw new Error("Use runExplainCommand for explain invocations.");
   }
-  throw new Error(`Unknown command "${sanitizeInline(parsed.command ?? "")}". Expected diff, scan, inspect, explain, or mcp.`);
+  throw new Error(`Unknown command "${sanitizeInline(parsed.command ?? "")}". Expected diff, scan, inspect, explain, agent, or mcp.`);
 }
 
 async function main(): Promise<void> {
@@ -466,14 +509,105 @@ async function main(): Promise<void> {
 
   if (parsed.command === "mcp") {
     if (parsed.positionals.length !== 0) {
-      throw new Error("Usage: pointsafe mcp [--root <dir>] [--disable-llm]");
+      throw new Error("Usage: pointsafe mcp [--root <dir>] [--db <path>] [--disable-llm]");
     }
     process.stderr.write("pointsafe-mcp-server ready on stdio\n");
     await runMcpStdioServer({
       ...(parsed.root ? { allowedRoot: parsed.root } : {}),
+      ...(parsed.dbPath ? { agentDbPath: parsed.dbPath } : {}),
       allowLlm: !parsed.disableLlm,
     });
     return;
+  }
+
+  if (parsed.command === "agent") {
+    const sub = parsed.positionals[0];
+    const store = new AgentStore(parsed.dbPath ?? DEFAULT_AGENT_DB_PATH);
+    try {
+      if (sub === "ingest") {
+        const reportPath = parsed.positionals[1];
+        if (!reportPath || parsed.positionals.length !== 2) {
+          throw new Error("Usage: pointsafe agent ingest <report.json> [--db <path>]");
+        }
+        const report = loadReportFromFile(reportPath);
+        const res = store.ingestReport(report);
+        if (parsed.format === "json") {
+          console.log(JSON.stringify(res.summary, null, 2));
+        } else {
+          console.log(`${res.inserted ? "Ingested" : "Already stored"} ${res.summary.id}: ${res.summary.summary}`);
+        }
+        return;
+      }
+      if (sub === "status") {
+        const fp = parsed.positionals[1];
+        const status = parsed.positionals[2] as FindingTriageStatus | undefined;
+        if (!fp || !status || !VALID_TRIAGE_STATUSES.has(status) || parsed.positionals.length !== 3) {
+          throw new Error("Usage: pointsafe agent status <fingerprint> <open|rotating|accepted|resolved> [--note <text>] [--db <path>]");
+        }
+        const rec = store.setFindingStatus(fp, status, parsed.note ?? "");
+        console.log(
+          parsed.format === "json"
+            ? JSON.stringify(rec, null, 2)
+            : `Updated ${rec.fingerprint} -> ${rec.status}${rec.note ? ` (${rec.note})` : ""}`,
+        );
+        return;
+      }
+      if (sub === "history") {
+        if (parsed.sessionId) {
+          const messages = store.getSessionMessages(parsed.sessionId, 100);
+          if (parsed.format === "json") {
+            console.log(JSON.stringify({ sessionId: parsed.sessionId, messages }, null, 2));
+          } else {
+            for (const m of messages) console.log(`[${m.role.toUpperCase()} ${m.createdAt}] ${m.content}\n`);
+          }
+          return;
+        }
+        const reports = store.listReports(20);
+        const sessions = store.listSessions(20);
+        const statuses = store.listFindingStatuses();
+        if (parsed.format === "json") {
+          console.log(JSON.stringify({ reports, sessions, statuses }, null, 2));
+        } else {
+          console.log(`Stored reports (${reports.length}):`);
+          for (const r of reports) console.log(`  - ${r.id}: ${r.summary}`);
+          console.log(`Sessions (${sessions.length}):`);
+          for (const s of sessions) console.log(`  - ${s.id}: ${s.title} (updated ${s.updatedAt})`);
+          console.log(`Triage statuses (${statuses.length}):`);
+          for (const st of statuses) console.log(`  - ${st.fingerprint}: ${st.status}${st.note ? ` (${st.note})` : ""}`);
+        }
+        return;
+      }
+      if (sub === "ask") {
+        const question = parsed.positionals.slice(1).join(" ").trim();
+        if (!question) {
+          throw new Error("Usage: pointsafe agent ask <question> [--report <report.json|id>] [--session <id>] [--db <path>] [--llm]");
+        }
+        let report: PointSafeReport | undefined;
+        let reportId: string | undefined;
+        if (parsed.reportRef) {
+          if (parsed.reportRef.endsWith(".json") || parsed.reportRef.includes("/") || parsed.reportRef.includes("\\")) {
+            report = loadReportFromFile(parsed.reportRef);
+          } else {
+            reportId = parsed.reportRef;
+          }
+        }
+        const ans = await askReportAgent(store, {
+          question,
+          ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+          ...(report ? { report } : {}),
+          ...(reportId ? { reportId } : {}),
+          llm: parsed.llm,
+          provider: parsed.provider,
+          ...(parsed.model ? { model: parsed.model } : {}),
+          ...(parsed.baseUrl ? { baseUrl: parsed.baseUrl } : {}),
+        });
+        console.log(parsed.format === "json" ? JSON.stringify(ans, null, 2) : `${ans.answer}\n\n[session=${ans.sessionId} mode=${ans.mode} intent=${ans.intent} turns=${ans.turnCount}]`);
+        return;
+      }
+      throw new Error("Usage: pointsafe agent <ingest|ask|history|status> [args]");
+    } finally {
+      store.close();
+    }
   }
 
   if (parsed.command === "explain") {
