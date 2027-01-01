@@ -77,7 +77,7 @@ async function main(): Promise<void> {
       [
         "sh",
         "-c",
-        "set -eu\nmkdir -p /app /etc /root/.ssh\nprintf 'mode=production\\nport=8080\\n' > /etc/app.conf\nprintf 'policy=strict\\n' > /etc/ps-mode.conf\nchmod 644 /etc/ps-mode.conf /etc/hosts\nprintf 'ok\\n' > /app/index.html\n",
+        "set -eu\nmkdir -p /app /etc /root/.ssh\nprintf 'mode=production\\nport=8080\\n' > /etc/app.conf\nprintf 'policy=strict\\n' > /etc/ps-mode.conf\nchmod 644 /etc/ps-mode.conf /etc/hosts\nprintf 'ok\\n' > /app/index.html\nsync\n",
       ],
       { user: "0" },
     );
@@ -106,6 +106,7 @@ async function main(): Promise<void> {
       `env RUNTIME_API_KEY=${FAKE_LIVE_ENV} sh -c 'while true; do nc -l -p 9099 >/dev/null 2>&1; done' </dev/null >/dev/null 2>&1 &`,
       `sh -c 'printf "RAM_ONLY_API_KEY=%s\\n" "$1"' _ '${FAKE_RAM_ONLY}' | awk '{ buf=$0; system("sleep 3600") }' >/dev/null 2>&1 &`,
       "sleep 1",
+      "sync",
       "ls -l /etc/app.conf /etc/hosts /app/.env /app/application.properties /root/.ssh/id_ed25519 /root/.ssh/id_rsa_v2 /usr/local/bin/ps-rogue /etc/cron.d/pointsafe-demo",
     ].join("\n");
 
@@ -234,32 +235,6 @@ async function main(): Promise<void> {
     // -------------------------------------------------------------------------
     // PROOF C: Trusted --offline-disk inspector VM (zero untrusted code booted)
     // -------------------------------------------------------------------------
-    // Quick diagnostic probe on targetPoint's copied disk layout inside a clean inspector VM.
-    {
-      const dbgNet = await createPerCloneNetwork(client, "pointsafe-offdbg", "target");
-      const { bootTrustedOfflineInspector: bootOff } = await import("../src/virtax/runner.js");
-      let dbgClone: Awaited<ReturnType<typeof bootOff>> | undefined;
-      try {
-        dbgClone = await bootOff(client, targetPoint.id, dbgNet.network, {
-          label: "dbg",
-          inspectorImage: "docker.io/library/alpine:3.21",
-        });
-        const dbg = await client.machine.exec(
-          dbgClone.machine,
-          [
-            "sh",
-            "-c",
-            "echo '=== MOUNTS ==='; cat /proc/mounts; echo '=== PARTITIONS ==='; cat /proc/partitions; echo '=== LSBLK ==='; ls -la /dev/vd* /mnt/pointsafe-target /mnt/pointsafe-target/app /mnt/pointsafe-target/etc/app.conf /mnt/pointsafe-target/root/.ssh 2>&1 || true; echo '=== FIND DEPTH 2 ==='; find /mnt/pointsafe-target -maxdepth 2 2>&1 | head -n 60 || true",
-          ],
-          { user: "0", timeout: 15 },
-        );
-        console.log("=== OFFLINE DISK LAYOUT PROBE ===\n" + new TextDecoder().decode(dbg.output));
-      } finally {
-        if (dbgClone) await cleanupCloneWithSweep(client, dbgClone).catch(() => {});
-        await removeInspectionNetworkIfEmpty(client, dbgNet.network);
-      }
-    }
-
     const offlineReport = await runPointSafe(client, {
       mode: "inspect",
       baselinePointId: baselinePoint.id,
