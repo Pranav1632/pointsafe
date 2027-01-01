@@ -81,18 +81,21 @@ Key flags: `--format text|json|markdown|html|sarif`, `--out <path>`, `--fail-on 
 
 ## Architecture
 
-```text
-Virtax Point(s)
-  |
-  +-- Baseline clone --> own private network (<prefix>-baseline-<runId>, egress: false)
-  +-- Target clone   --> own private network (<prefix>-target-<runId>,   egress: false)
-        +-- waitForReady -> disk.copy(boot + extra blocks) -> machine.create(from: point)
-        +-- read back OciMachine.devices to verify egress === false
-        +-- prioritized POSIX collector (disk + /proc environ/cmdline + optional /proc/*/mem)
-        +-- PointDiff (LCS unified diffs, mode changes, packages, ports, SUID, cron, env keys)
-        +-- PointScan (deterministic rules + multi-signal scorer -> redaction + SHA-256 fingerprints)
-        +-- finally: stop + machine.remove() + explicit per-disk removal + label sweep + remove clone network
+```mermaid
+flowchart LR
+  CLI["CLI / MCP Agent"] --> RUN["Virtax Lifecycle (per-clone nets, egress: false)"]
+  RUN --> CLONES["Ephemeral Clones (Baseline & Target)"]
+  CLONES --> COL["POSIX Collector (disk + /proc + optional mem)"]
+  COL --> DIFF["PointDiff"]
+  COL --> SCAN["PointScan (deterministic rules + scorer)"]
+  SCAN --> REDACT["Redaction Engine (masks + SHA-256)"]
+  DIFF --> REDACT
+  REDACT --> REPORTS["Reports (text / json / md / html / sarif)"]
+  REPORTS --> EXPLAIN["Optional Explain Triage"]
+  REPORTS --> VIEWER["Hosted Boxd Viewer"]
 ```
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for detailed component, sequence, collector, detection/redaction, diff, cleanup/recovery, explain/MCP, and CI/hosted-viewer flows.
 
 ## Trust model and limitations
 
