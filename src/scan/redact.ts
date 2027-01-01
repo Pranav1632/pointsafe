@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { SECRET_RULES, type SecretRule } from "./rules.js";
+import { SECRET_RULES, SENSITIVE_KEY_NAME_RE, type SecretRule } from "./rules.js";
 
 /** Produces a deterministic non-reversible SHA-256 fingerprint (first 16 hex chars) for dedup. */
 export function fingerprintSecret(value: string): string {
@@ -89,8 +89,7 @@ function scrubRuleMatches(input: string, rule: SecretRule): string {
   return scrubMatches(input, rule.pattern, rule.valueGroup, rule.valueGroups);
 }
 
-const SENSITIVE_KEY_RE =
-  /(?:secret|token|passw(?:or)?d|passphrase|credential|apikey|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|session[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret)(?![a-z])/i;
+const SENSITIVE_KEY_RE = SENSITIVE_KEY_NAME_RE;
 
 // Key (bare or JSON/YAML quoted) followed by `:`/`=` and a double-quoted, single-quoted or bare value.
 const ASSIGNMENT_RE =
@@ -199,17 +198,78 @@ export function shannonEntropy(value: string): number {
   return entropy;
 }
 
+const KNOWN_PLACEHOLDER_LITERALS = new Set(["AKIAIOSFODNN7EXAMPLE"]);
 const PLACEHOLDER_RE =
-  /^(example|changeme|placeholder|your[_-]|dummy|sample|test|xxx+|000+|null|none|undefined|true|false|\$\{|<|\{\{)/i;
-const PLACEHOLDER_WORD_RE = /(?:example|placeholder|changeme|change[_-]?me|dummy|sample|redacted)/i;
+  /^(?:your[_-]|changeme|change[_-]?me|placeholder|redacted|example(?:[_-]?value|[_-]?key|[_-]?token|[_-]?secret|[_-]?pass(?:word)?)?|dummy(?:[_-]?value|[_-]?key|[_-]?token|[_-]?secret|[_-]?pass(?:word)?)?|sample(?:[_-]?value|[_-]?key|[_-]?token|[_-]?secret|[_-]?pass(?:word)?)?|test(?:[_-]?(?:value|key|token|secret|pass(?:word)?)|[0-9]{1,6})?|xxx+|000+|null|none|undefined|true|false|\$\{|<|\{\{)$/i;
+const PLACEHOLDER_PREFIX_RE = /^(?:your[_-]|changeme[_-]?|change[_-]me[_-]?|placeholder[_-]?|example[_-]|dummy[_-]|sample[_-]|\$\{|<|\{\{)/i;
+const PLACEHOLDER_BOUNDED_WORD_RE = /(?:^|[^A-Za-z0-9])(?:changeme|change[_-]?me|placeholder|redacted)(?:[^A-Za-z0-9]|$)/i;
 
 export function looksLikePlaceholder(value: string): boolean {
   const v = value.trim().replace(/^["']|["']$/g, "");
   if (v.length < 8) return true;
+  if (KNOWN_PLACEHOLDER_LITERALS.has(v)) return true;
   if (PLACEHOLDER_RE.test(v)) return true;
-  if (PLACEHOLDER_WORD_RE.test(v)) return true;
+  if (PLACEHOLDER_PREFIX_RE.test(v)) return true;
+  if (PLACEHOLDER_BOUNDED_WORD_RE.test(v)) return true;
   if (/^([a-zA-Z0-9])\1{6,}$/.test(v)) return true;
   if (/^[*xX._-]+$/.test(v)) return true;
   if (/^\$\{[^}]{1,256}\}$/.test(v)) return true;
   return false;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PURE_HEX_RE = /^[0-9a-f]{20,}$/i;
+const URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const PATH_LIKE_RE = /^(?:\.{0,2}\/|[A-Za-z]:\\)/;
+const SEMVER_RE = /^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$/;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/;
+const PREFIXED_TOKEN_RE = /^[A-Za-z][A-Za-z0-9]{1,15}(?:[_-][A-Za-z0-9]{1,12})?[_-]([A-Za-z0-9_-]{16,})$/;
+
+/**
+ * Deterministic multi-signal scorer for catching unknown-prefix API keys and high-entropy
+ * opaque credentials without relying on vendor prefixes or AI.
+ *
+ * Requires length, structural shape (mixed char classes or `prefix_payload` format),
+ * Shannon entropy, character uniqueness, and passes an explicit structural FP deny-list
+ * (UUIDs, bare hex hashes/SHAs, URLs, paths, semver, timestamps, public key blobs).
+ */
+export function isLikelyGenericSecret(value: string): boolean {
+  const v = value.trim().replace(/^["']|["']$/g, "");
+  if (v.length < 20 || v.length > 512) return false;
+  if (looksLikePlaceholder(v)) return false;
+  if (/\s/.test(v)) return false;
+  if (UUID_RE.test(v)) return false;
+  if (PURE_HEX_RE.test(v)) return false;
+  if (URL_RE.test(v)) return false;
+  if (PATH_LIKE_RE.test(v)) return false;
+  if (SEMVER_RE.test(v)) return false;
+  if (ISO_TIMESTAMP_RE.test(v)) return false;
+  if (/^(?:MII[A-Za-z0-9+/=]{16,}|ssh-(?:rsa|ed25519|ecdsa|dss)\b)/i.test(v)) return false;
+
+  const hasLower = /[a-z]/.test(v);
+  const hasUpper = /[A-Z]/.test(v);
+  const hasDigit = /[0-9]/.test(v);
+  const hasSym = /[^A-Za-z0-9]/.test(v);
+  const classes = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSym ? 1 : 0);
+
+  const prefixed = PREFIXED_TOKEN_RE.exec(v);
+  if (prefixed) {
+    const payload = prefixed[1]!;
+    const pClasses =
+      (/[a-z]/.test(payload) ? 1 : 0) + (/[A-Z]/.test(payload) ? 1 : 0) + (/[0-9]/.test(payload) ? 1 : 0);
+    // Unknown vendor prefix (`acme_live_...`, `corp-tok-...`) with mixed random payload.
+    if (pClasses < 2 || PURE_HEX_RE.test(payload)) {
+      if (shannonEntropy(payload) < 3.7) return false;
+    } else if (shannonEntropy(payload) < 3.5) {
+      return false;
+    }
+    const uniqueRatio = new Set(payload).size / payload.length;
+    return uniqueRatio >= 0.4;
+  }
+
+  // Unprefixed opaque token: demand at least 3 character classes and solid entropy/diversity.
+  if (classes < 3) return false;
+  if (shannonEntropy(v) < 3.7) return false;
+  const uniqueRatio = new Set(v).size / v.length;
+  return uniqueRatio >= 0.4;
 }

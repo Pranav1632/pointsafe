@@ -13,6 +13,20 @@ export interface SecretRule {
   readonly description: string;
 }
 
+/**
+ * Single source of truth for sensitive assignment key terms, shared between deterministic
+ * PointScan detection (`env-secret-assignment`) and free-form report redaction (`redact.ts`).
+ */
+export const SENSITIVE_KEY_ALT =
+  "(?:secret|token|passw(?:or)?d|passphrase|credential|creds|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|auth[_-]?token|refresh[_-]?token|access[_-]?token|session[_-]?token|session[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|client[_-]?key|service[_-]?key|webhook[_-]?secret|hmac[_-]?key|jwt[_-]?secret|db[_-]?pass|connection[_-]?string)";
+
+export const SENSITIVE_KEY_NAME_RE = new RegExp(`${SENSITIVE_KEY_ALT}(?![a-z])`, "i");
+
+const ENV_SECRET_ASSIGNMENT_RE = new RegExp(
+  `(?:^|[\\s{,;])["']?([A-Z0-9_.-]{0,48}${SENSITIVE_KEY_ALT}[A-Z0-9_.-]{0,48})["']?\\s*[:=]\\s*(?:"([^"\\r\\n]{8,4096})"|'([^'\\r\\n]{8,4096})'|([^\\s'"#;,]{8,4096}))`,
+  "gi",
+);
+
 export const SECRET_RULES: readonly SecretRule[] = [
   {
     id: "private-key-pem",
@@ -104,9 +118,8 @@ export const SECRET_RULES: readonly SecretRule[] = [
     id: "env-secret-assignment",
     title: "Sensitive Environment/Config Assignment",
     severity: "medium",
-    // Supports bare env keys, YAML keys and JSON quoted keys; captures quoted values with spaces too.
-    pattern:
-      /(?:^|[\s{,;])["']?([A-Z0-9_-]{0,48}(?:SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|PASSWORD|PASSWD|AUTH[_-]?KEY|CLIENT[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|MASTER[_-]?KEY|SESSION[_-]?KEY)[A-Z0-9_-]{0,48})["']?\s*[:=]\s*(?:"([^"\r\n]{8,4096})"|'([^'\r\n]{8,4096})'|([^\s'"#;,]{10,4096}))/gi,
+    // Supports bare env keys, dotted keys (e.g. db.password), YAML keys, and JSON quoted keys.
+    pattern: ENV_SECRET_ASSIGNMENT_RE,
     valueGroups: [2, 3, 4],
     minEntropy: 3.0,
     description: "Assignment to a sensitive variable name with a non-placeholder value.",
@@ -132,7 +145,9 @@ export const SENSITIVE_ARTIFACT_PATTERNS: readonly {
     id: "ssh-private-key-file",
     title: "SSH Private Key File",
     severity: "critical",
-    match: (p) => /\/(id_rsa|id_ed25519|id_ecdsa|id_dsa)$/.test(p),
+    // Matches standard and renamed SSH private key variants (e.g. id_rsa_v2, id_ed25519_prod), excluding .pub.
+    match: (p) =>
+      /\/(id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[_.-][A-Za-z0-9._-]+)?$/.test(p) && !p.endsWith(".pub"),
     description: "SSH private key file exists inside the Point filesystem.",
   },
   {

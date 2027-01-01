@@ -209,4 +209,64 @@ describe("PointScan engine", () => {
     assert.equal(memFindings[0]!.severity, "high");
     assert.match(memFindings[0]!.description, /heap\/memory/);
   });
+
+  it("detects passphrase, credential, dotted keys, renamed SSH keys, unknown-prefix tokens, and cross-rule proc-mem dedup", () => {
+    const passPhrase = "PassPhrase_9kP2xQ7vL4nR8wT5";
+    const credVal = "CredValue_3zM6nB9vC2xL5kJ8";
+    const dottedVal = "DottedDb_7qR8sT2vW4xY6zA1";
+    const customPrefix = "acme_live_9xK2mP4qR6sT8uV0wY1zA3";
+    const sampleSecret = "x9K2mP_sample_7qR8sT2vW4zA";
+    const state: CollectedState = {
+      ...baseState(),
+      files: [
+        { path: "/root/.ssh/id_rsa_v2", size: 419, mode: "600", sha256: "999" },
+        { path: "/root/.ssh/id_rsa_v2.pub", size: 99, mode: "644", sha256: "888" },
+      ],
+    };
+    const candidates: RawSecretCandidate[] = [
+      {
+        source: "file",
+        location: "file:/app/settings.properties",
+        content: [
+          `key_passphrase=${passPhrase}`,
+          `service_credential=${credVal}`,
+          `spring.datasource.password=${dottedVal}`,
+          `VENDOR_FOO=${customPrefix}`,
+          `API_TOKEN=${sampleSecret}`,
+          "FILE_HASH=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "REQ_ID=550e8400-e29b-41d4-a716-446655440000",
+        ].join("\n"),
+      },
+      {
+        source: "proc-environ",
+        location: "proc:pid=77(app)/environ:VENDOR_FOO",
+        keyName: "VENDOR_FOO",
+        content: `VENDOR_FOO=${customPrefix}`,
+      },
+      {
+        source: "proc-mem",
+        location: "proc:pid=77(app)/mem:heap",
+        content: `${customPrefix}\n`,
+      },
+    ];
+
+    const result = scanPointState(state, candidates);
+    const serialized = JSON.stringify(result);
+
+    for (const raw of [passPhrase, credVal, dottedVal, customPrefix, sampleSecret]) {
+      assert.ok(!serialized.includes(raw), `raw secret leaked: ${raw}`);
+    }
+
+    assert.ok(result.findings.some((f) => f.ruleId === "ssh-private-key-file" && f.location === "file:/root/.ssh/id_rsa_v2"));
+    assert.ok(!result.findings.some((f) => f.location.endsWith(".pub")));
+    assert.ok(result.findings.filter((f) => f.source === "file" && f.ruleId === "env-secret-assignment").length >= 4);
+    assert.ok(result.findings.some((f) => f.source === "file" && f.ruleId === "unknown-key-token"));
+    assert.equal(
+      result.findings.filter((f) => f.source === "proc-mem").length,
+      0,
+      "same-PID proc-mem copy should dedupe even when matched by a different rule",
+    );
+    assert.ok(!serialized.includes("550e8400-e29b-41d4-a716-446655440000"));
+    assert.ok(!serialized.includes("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+  });
 });

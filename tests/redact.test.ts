@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   fingerprintSecret,
+  isLikelyGenericSecret,
   looksLikePlaceholder,
   maskSecret,
   redactText,
@@ -130,9 +131,28 @@ describe("redact helpers", () => {
     assert.ok(redactedNested.includes("****"));
   });
 
-  it("treats AWS example keys as placeholders but not high-entropy lookalikes", () => {
+  it("treats AWS example keys as placeholders but not real tokens containing sample/test/example", () => {
     assert.equal(looksLikePlaceholder("AKIAIOSFODNN7EXAMPLE"), true);
     assert.equal(looksLikePlaceholder("ghp_X9kL2mP4qR6sT8uV0wY1zA3bC5dE7fG9"), false);
     assert.equal(looksLikePlaceholder("SuperStr0ngDBPass99!"), false);
+    assert.equal(looksLikePlaceholder("test_prod_9kL2mP4qR6sT8uV"), false);
+    assert.equal(looksLikePlaceholder("x9K2mP_sample_7qR8sT2vW"), false);
+    assert.equal(looksLikePlaceholder("my_example_token_9xK2mP4qR6sT"), false);
+    assert.equal(looksLikePlaceholder("test_value"), true);
+    assert.equal(looksLikePlaceholder("sample_key"), true);
+    assert.equal(looksLikePlaceholder("example_token"), true);
+  });
+
+  it("scores unknown-prefix and opaque high-entropy keys without flagging hashes/UUIDs/paths", () => {
+    assert.equal(isLikelyGenericSecret("acme_live_9xK2mP4qR6sT8uV0wY1zA3"), true);
+    assert.equal(isLikelyGenericSecret("corp-tok-8fK2mP9qR4sT7uV1wX3yZ5"), true);
+    assert.equal(isLikelyGenericSecret("9kP2xQ7vL4nR8wT5mZ3bC6dE1fG"), true);
+    // Structural false-positive rejections
+    assert.equal(isLikelyGenericSecret("550e8400-e29b-41d4-a716-446655440000"), false);
+    assert.equal(isLikelyGenericSecret("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), false);
+    assert.equal(isLikelyGenericSecret("/usr/local/lib/node_modules/pkg/index.js"), false);
+    assert.equal(isLikelyGenericSecret("https://example.com/v1/health/check"), false);
+    assert.equal(isLikelyGenericSecret("2027-01-01T18:55:48.000Z"), false);
+    assert.equal(isLikelyGenericSecret("Abc123Abc123Abc123Abc123Abc123"), false);
   });
 });
