@@ -6,7 +6,7 @@
 
 **Air-gapped security, live runtime memory inspection, state-drift detection, and persistent SQLite triage for [Virtax](https://virtax.dev) VM snapshots (Points).**
 
-[Live Viewer](https://weak-frost.boxd.sh) · [Live KVM Triple Proof (`53161919379`)](https://github.com/Pranav1632/pointsafe/actions/runs/53161919379) · [Real Results Dossier](docs/RESULTS.md) · [Architecture](ARCHITECTURE.md) · [Persistent Agent](#persistent-sqlite-report-agent) · [MCP Server](#mcp-server-8-tools) · [Trust Model](#trust-model-and-limitations)
+[Live Viewer](https://weak-frost.boxd.sh) · [Live KVM Triple Proof (`53161919379`)](https://github.com/Pranav1632/pointsafe/actions/runs/53161919379) · [Real Results Dossier](docs/RESULTS.md) · [CLI Results](docs/CLI_RESULTS.md) · [Architecture](ARCHITECTURE.md) · [All CLI Commands](#all-cli-commands-no-results) · [MCP Server](#mcp-server-8-tools) · [Trust Model](#trust-model-and-limitations)
 
 ---
 
@@ -20,7 +20,7 @@
 6. [Measured Benchmarks & Charts](#measured-benchmarks--charts)
 7. [Live Virtax KVM Triple Proof (`53161919379`)](#live-virtax-kvm-triple-proof-53161919379)
 8. [Quick Start](#quick-start)
-9. [Complete CLI Reference & Exit Codes](#complete-cli-reference--exit-codes)
+9. [All CLI Commands (No Results)](#all-cli-commands-no-results)
 10. [Deterministic Detection Engine & Redaction Pipeline](#deterministic-detection-engine--redaction-pipeline)
 11. [PointDiff State-Drift Matrix](#pointdiff-state-drift-matrix)
 12. [Persistent SQLite Report Agent](#persistent-sqlite-report-agent)
@@ -433,19 +433,83 @@ node dist/cli.js agent history --session incident-1 --db .pointsafe/agent.db
 
 ---
 
-## Complete CLI Reference & Exit Codes
+## All CLI Commands (No Results)
 
-```text
-pointsafe diff <baseline-point> <target-point> [options]
-pointsafe scan <point-id> [options]
-pointsafe inspect <target-point> [--baseline <baseline-point>] [options]
-pointsafe explain <report.json> [--format text|markdown|json] [--llm] [options]
-pointsafe agent ingest <report.json> [--db <path>]
-pointsafe agent ask <question> [--report <report.json|id>] [--session <id>] [--db <path>] [--llm] [--format text|json]
-pointsafe agent history [--session <id>] [--db <path>] [--format text|json]
-pointsafe agent status <fingerprint> <open|rotating|accepted|resolved> [--note <text>] [--db <path>]
-pointsafe mcp [--root <dir>] [--db <path>] [--disable-llm]
+For exact captured outputs and exit codes for every command below, see [`docs/CLI_RESULTS.md`](docs/CLI_RESULTS.md).
+
+```bash
+# Build, typecheck, test, and mock demo
+npm install
+npm run check
+npm run build
+npm test
+npm run demo:mock
+
+# Help
+node dist/cli.js --help
+
+# Scan a single Virtax Point
+node dist/cli.js scan <point-id>
+node dist/cli.js scan <point-id> --include-proc-mem --fail-on high
+node dist/cli.js scan <point-id> --offline-disk --inspector-image docker.io/library/alpine:3.21
+node dist/cli.js scan <point-id> --format json --out reports/scan.json
+
+# Diff two Virtax Points (separate isolated network per clone)
+node dist/cli.js diff <baseline-point> <target-point>
+node dist/cli.js diff <baseline-point> <target-point> --fail-on-new-port --fail-on-new-suid
+node dist/cli.js diff <baseline-point> <target-point> --offline-disk --format markdown --out reports/diff.md
+
+# Combined inspect (PointScan + PointDiff + Policy Gate)
+node dist/cli.js inspect <target-point> --baseline <baseline-point>
+node dist/cli.js inspect <target-point> --baseline <baseline-point> --include-proc-mem --fail-on high --fail-on-new-port --fail-on-new-suid
+node dist/cli.js inspect <target-point> --baseline <baseline-point> --include-proc-mem --format html --out reports/live-report.html
+node dist/cli.js inspect <target-point> --baseline <baseline-point> --include-proc-mem --format sarif --out reports/live-report.sarif
+node dist/cli.js inspect <target-point> --baseline <baseline-point> --offline-disk --inspector-image docker.io/library/alpine:3.21 --format json --out reports/offline-report.json
+node dist/cli.js inspect <target-point> --baseline <baseline-point> --network custom-airgap --keep
+
+# Post-scan triage explain (offline default or optional LLM)
+node dist/cli.js explain <report.json> --format text
+node dist/cli.js explain <report.json> --format markdown --out reports/explain.md
+node dist/cli.js explain <report.json> --format json --out reports/explain.json
+node dist/cli.js explain <report.json> --llm --provider auto
+node dist/cli.js explain <report.json> --llm --provider openai --model gpt-4o-mini
+node dist/cli.js explain <report.json> --llm --provider anthropic --model claude-3-5-sonnet-latest
+node dist/cli.js explain <report.json> --llm --provider ollama --model llama3.2:3b
+
+# Persistent SQLite contextual report agent
+node dist/cli.js agent ingest <report.json> --db .pointsafe/agent.db
+node dist/cli.js agent ingest <report.json> --db .pointsafe/agent.db --format json
+node dist/cli.js agent ask "summarize the report" --report <report.json|id> --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "which secrets were in RAM?" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "show drift" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "check airgap isolation and cleanup" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "compare with previous scan history" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "explain PSF-013" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "mark PSF-013 as rotating note: SEC-101" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "how do I fix it?" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "what should I remediate first?" --session <id> --db .pointsafe/agent.db
+node dist/cli.js agent ask "summarize risks" --session <id> --db .pointsafe/agent.db --format json
+node dist/cli.js agent ask "explain PSF-013" --session <id> --db .pointsafe/agent.db --llm --provider ollama --model llama3.2:3b
+node dist/cli.js agent ask "explain PSF-013" --session <id> --db .pointsafe/agent.db --llm --provider boxd-codex --boxd-machine <machine>
+node dist/cli.js agent ask "explain PSF-013" --session <id> --db .pointsafe/agent.db --llm --provider boxd-codex --boxd-machine <machine> --boxd-session <session-id> --boxd-harness codex
+node dist/cli.js agent ask "explain PSF-013" --session <id> --db .pointsafe/agent.db --llm --provider openai
+node dist/cli.js agent ask "explain PSF-013" --session <id> --db .pointsafe/agent.db --llm --provider anthropic
+node dist/cli.js agent status <fingerprint> <open|rotating|accepted|resolved> --note "<text>" --db .pointsafe/agent.db
+node dist/cli.js agent history --db .pointsafe/agent.db
+node dist/cli.js agent history --db .pointsafe/agent.db --format json
+node dist/cli.js agent history --session <id> --db .pointsafe/agent.db --format json
+
+# Zero-dependency MCP stdio server (8 tools)
+node dist/cli.js mcp
+node dist/cli.js mcp --root <dir> --db .pointsafe/agent.db --disable-llm
+
+# Virtax cluster cleanup verification
+vx machine list
+vx disk list
+vx network list
 ```
+
+### Flag Reference & Exit Codes
 
 | Flag | Applies to | Description |
 | --- | --- | --- |
@@ -647,6 +711,7 @@ pointsafe/
 ├── tests/                      # 13 test files, 17 suites, 265 tests (incl. 1,000 fuzz cases)
 ├── fixtures/                   # Mock demo & live Virtax KVM triple-proof runner
 ├── docs/
+│   ├── CLI_RESULTS.md          # Every CLI/MCP/agent command with verbatim captured results
 │   ├── RESULTS.md              # Real KVM 53161919379 dossier, finding tables & agent transcript
 │   └── screenshots/            # 2x Retina viewer-hub & live-report screenshots
 ├── serve-reports.mjs           # Hardened Boxd report server (CSP, XFO DENY, /api/status)
