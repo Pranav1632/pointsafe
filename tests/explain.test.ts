@@ -294,8 +294,30 @@ describe("pointsafe explain engine", () => {
 
     await assert.rejects(
       () => explainReport(crafted, { llm: true, env: {} }),
-      /requires OPENAI_API_KEY or ANTHROPIC_API_KEY/,
+      /requires OPENAI_API_KEY, ANTHROPIC_API_KEY, or --provider ollama/,
     );
+
+    // Keyless local Ollama provider must work without an API key or Authorization header.
+    let ollamaUrl = "";
+    let ollamaAuth: string | null = null;
+    const ollamaRes = await explainReport(crafted, {
+      llm: true,
+      provider: "ollama",
+      model: "llama3.2",
+      env: {},
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        ollamaUrl = String(url);
+        ollamaAuth = new Headers(init?.headers).get("authorization");
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "Local Ollama summary." } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    assert.equal(ollamaUrl, "http://127.0.0.1:11434/v1/chat/completions");
+    assert.equal(ollamaAuth, null);
+    assert.equal(ollamaRes.provider, "ollama");
+    assert.equal(ollamaRes.llmNarrative, "Local Ollama summary.");
 
     let capturedUrl = "";
     let capturedBody = "";

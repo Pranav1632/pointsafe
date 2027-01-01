@@ -105,7 +105,7 @@ describe("pointsafe MCP server", () => {
 
     const list = await handleJsonRpcMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     const tools = (list?.result as { tools: typeof MCP_TOOLS }).tools;
-    assert.equal(tools.length, 5);
+    assert.equal(tools.length, 8);
     assert.deepEqual(
       tools.map((t) => t.name),
       [
@@ -114,6 +114,9 @@ describe("pointsafe MCP server", () => {
         "pointsafe_scan_point",
         "pointsafe_diff_points",
         "pointsafe_inspect_point",
+        "pointsafe_agent_ask",
+        "pointsafe_agent_history",
+        "pointsafe_agent_mark_finding",
       ],
     );
 
@@ -334,6 +337,122 @@ describe("pointsafe MCP server", () => {
     }
   });
 
+  it("persists contextual report agent memory, triage status, and history across MCP calls", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pointsafe-mcp-agent-"));
+    try {
+      const reportFile = join(root, "report.json");
+      const dbPath = join(root, ".pointsafe", "mcp-agent.db");
+      writeFileSync(reportFile, JSON.stringify(makeReport()), "utf8");
+      const opts = { allowedRoot: root, agentDbPath: dbPath, allowLlm: false };
+
+      const blocked = await handleJsonRpcMessage(
+        {
+          jsonrpc: "2.0",
+          id: 30,
+          method: "tools/call",
+          params: {
+            name: "pointsafe_agent_ask",
+            arguments: { question: "summarize", report_path: "report.json", llm: true },
+          },
+        },
+        opts,
+      );
+      assert.equal((blocked?.result as { isError: boolean }).isError, true);
+
+      const ask1 = await handleJsonRpcMessage(
+        {
+          jsonrpc: "2.0",
+          id: 31,
+          method: "tools/call",
+          params: {
+            name: "pointsafe_agent_ask",
+            arguments: { question: "explain PSF-002", report_path: "report.json", session_id: "ses_mcp", response_format: "json" },
+          },
+        },
+        opts,
+      );
+      const a1 = (ask1?.result as { isError?: boolean; structuredContent: { intent: string; answer: string; turnCount: number } }).structuredContent;
+      assert.equal((ask1?.result as { isError?: boolean }).isError, undefined);
+      assert.equal(a1.intent, "finding");
+      assert.ok(a1.answer.includes("5555666677778888"));
+      assert.equal(a1.turnCount, 2);
+
+      const mark = await handleJsonRpcMessage(
+        {
+          jsonrpc: "2.0",
+          id: 32,
+          method: "tools/call",
+          params: {
+            name: "pointsafe_agent_mark_finding",
+            arguments: { fingerprint: "5555666677778888", status: "rotating", note: "SEC-42" },
+          },
+        },
+        opts,
+      );
+      assert.equal((mark?.result as { structuredContent: { status: string; note: string } }).structuredContent.status, "rotating");
+
+      const ask2 = await handleJsonRpcMessage(
+        {
+          jsonrpc: "2.0",
+          id: 33,
+          method: "tools/call",
+          params: {
+            name: "pointsafe_agent_ask",
+            arguments: { question: "how do I fix it?", session_id: "ses_mcp", response_format: "json" },
+          },
+        },
+        opts,
+      );
+      const a2 = (ask2?.result as { structuredContent: { intent: string; answer: string; turnCount: number } }).structuredContent;
+      assert.equal(a2.intent, "follow-up");
+      assert.ok(a2.answer.includes("PSF-002"));
+      assert.ok(a2.answer.includes("status=rotating: SEC-42"));
+      assert.equal(a2.turnCount, 4);
+
+      const hist = await handleJsonRpcMessage(
+        {
+          jsonrpc: "2.0",
+          id: 34,
+          method: "tools/call",
+          params: {
+            name: "pointsafe_agent_history",
+            arguments: { session_id: "ses_mcp", fingerprint: "5555666677778888", response_format: "json" },
+          },
+        },
+        opts,
+      );
+      const h = (hist?.result as {
+        structuredContent: {
+          reports: unknown[];
+          sessions: unknown[];
+          statuses: { status: string }[];
+          messages: unknown[];
+          fingerprintHistory: unknown[];
+        };
+      }).structuredContent;
+      assert.equal(h.reports.length, 1);
+      assert.equal(h.sessions.length, 1);
+      assert.equal(h.statuses[0]!.status, "rotating");
+      assert.equal(h.messages.length, 4);
+      assert.equal(h.fingerprintHistory.length, 1);
+
+      const badMark = await handleJsonRpcMessage(
+        {
+          jsonrpc: "2.0",
+          id: 35,
+          method: "tools/call",
+          params: { name: "pointsafe_agent_mark_finding", arguments: { fingerprint: "abc", status: "bogus" } },
+        },
+        opts,
+      );
+      assert.equal((badMark?.result as { isError: boolean }).isError, true);
+
+      assert.ok(existsSync(dbPath));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("serves real newline-delimited JSON-RPC over spawned stdio (`dist/cli.js mcp`)", async () => {
     const cliJs = "dist/cli.js";
     if (!existsSync(cliJs)) return;
@@ -376,7 +495,7 @@ describe("pointsafe MCP server", () => {
       assert.equal(responses[0]!.id, 1);
       assert.equal(responses[1]!.error?.code, -32700);
       assert.equal(responses[2]!.id, 2);
-      assert.equal((responses[2]!.result as { tools: unknown[] }).tools.length, 5);
+      assert.equal((responses[2]!.result as { tools: unknown[] }).tools.length, 8);
       assert.equal(responses[3]!.id, 3);
       assert.equal(
         (responses[3]!.result as { structuredContent: { exposureStats: { totalFindings: number } } }).structuredContent.exposureStats.totalFindings,

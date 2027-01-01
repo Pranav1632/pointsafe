@@ -145,10 +145,36 @@ describe("PointSafe CLI argument parsing and target resolution", () => {
     assert.equal(explainArgs.baseUrl, "https://proxy.example.com");
     assert.throws(() => parseArgs(["explain", "r.json", "--provider", "gemini"]), /Invalid --provider/);
 
-    const mcpArgs = parseArgs(["mcp", "--root=reports", "--disable-llm"]);
+    const mcpArgs = parseArgs(["mcp", "--root=reports", "--db=.pointsafe/test.db", "--disable-llm"]);
     assert.equal(mcpArgs.command, "mcp");
     assert.equal(mcpArgs.root, "reports");
+    assert.equal(mcpArgs.dbPath, ".pointsafe/test.db");
     assert.equal(mcpArgs.disableLlm, true);
+
+    const agentArgs = parseArgs([
+      "agent",
+      "ask",
+      "summarize",
+      "risks",
+      "--report=reports/mock-report.json",
+      "--session=ses_cli",
+      "--db=.pointsafe/cli.db",
+      "--note=ticket-7",
+      "--llm",
+      "--provider=ollama",
+      "--model=llama3.2",
+      "--format=json",
+    ]);
+    assert.equal(agentArgs.command, "agent");
+    assert.deepEqual(agentArgs.positionals, ["ask", "summarize", "risks"]);
+    assert.equal(agentArgs.reportRef, "reports/mock-report.json");
+    assert.equal(agentArgs.sessionId, "ses_cli");
+    assert.equal(agentArgs.dbPath, ".pointsafe/cli.db");
+    assert.equal(agentArgs.note, "ticket-7");
+    assert.equal(agentArgs.llm, true);
+    assert.equal(agentArgs.provider, "ollama");
+    assert.equal(agentArgs.model, "llama3.2");
+    assert.equal(agentArgs.format, "json");
 
     const offlineArgs = parseArgs([
       "inspect",
