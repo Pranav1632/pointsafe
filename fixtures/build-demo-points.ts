@@ -234,6 +234,32 @@ async function main(): Promise<void> {
     // -------------------------------------------------------------------------
     // PROOF C: Trusted --offline-disk inspector VM (zero untrusted code booted)
     // -------------------------------------------------------------------------
+    // Quick diagnostic probe on targetPoint's copied disk layout inside a clean inspector VM.
+    {
+      const dbgNet = await createPerCloneNetwork(client, "pointsafe-offdbg", "target");
+      const { bootTrustedOfflineInspector: bootOff } = await import("../src/virtax/runner.js");
+      let dbgClone: Awaited<ReturnType<typeof bootOff>> | undefined;
+      try {
+        dbgClone = await bootOff(client, targetPoint.id, dbgNet.network, {
+          label: "dbg",
+          inspectorImage: "docker.io/library/alpine:3.21",
+        });
+        const dbg = await client.machine.exec(
+          dbgClone.machine,
+          [
+            "sh",
+            "-c",
+            "echo '=== MOUNTS ==='; cat /proc/mounts; echo '=== PARTITIONS ==='; cat /proc/partitions; echo '=== LSBLK ==='; ls -la /dev/vd* /mnt/pointsafe-target /mnt/pointsafe-target/app /mnt/pointsafe-target/etc/app.conf /mnt/pointsafe-target/root/.ssh 2>&1 || true; echo '=== FIND DEPTH 2 ==='; find /mnt/pointsafe-target -maxdepth 2 2>&1 | head -n 60 || true",
+          ],
+          { user: "0", timeout: 15 },
+        );
+        console.log("=== OFFLINE DISK LAYOUT PROBE ===\n" + new TextDecoder().decode(dbg.output));
+      } finally {
+        if (dbgClone) await cleanupCloneWithSweep(client, dbgClone).catch(() => {});
+        await removeInspectionNetworkIfEmpty(client, dbgNet.network);
+      }
+    }
+
     const offlineReport = await runPointSafe(client, {
       mode: "inspect",
       baselinePointId: baselinePoint.id,
