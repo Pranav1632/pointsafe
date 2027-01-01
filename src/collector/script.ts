@@ -17,7 +17,21 @@ function positiveInt(value: number, fallback: number): number {
   return Number.isFinite(value) ? Math.max(1, Math.floor(value)) : fallback;
 }
 
-export function buildCollectorScript(config: PointSafeConfig): string {
+export interface CollectorScriptOptions {
+  /**
+   * When set (trusted `--offline-disk` inspector VM mode), reads disk artifacts strictly from this
+   * mounted target root using the inspector's own clean binaries, strips the mount prefix from
+   * emitted paths, and skips all `/proc` live-process inspection (since the untrusted Point never booted).
+   */
+  readonly offlineTargetRoot?: string;
+}
+
+export function buildCollectorScript(config: PointSafeConfig, options: CollectorScriptOptions = {}): string {
+  const offlineRoot = options.offlineTargetRoot?.trim().replace(/\/+$/, "");
+  const isOffline = Boolean(offlineRoot);
+  if (isOffline) {
+    return buildOfflineCollectorScript(config, offlineRoot!);
+  }
   const paths = config.scanPaths.map(shQuote).join(" ");
   const maxBytes = Math.max(1024, positiveInt(config.maxFileBytes, 128 * 1024));
   const maxFiles = Math.max(50, positiveInt(config.maxFiles, 2500));
@@ -308,6 +322,229 @@ echo "PS|AUTHKEYS|$AK_COUNT"
 for cf in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*; do
   [ -f "$cf" ] && echo "PS|CRON|$(enc "$cf")"
 done
+
+echo "PS|DONE|OK"
+`;
+}
+
+/**
+ * Trusted offline-disk collector executed inside a clean inspector VM with the copied untrusted
+ * Point disk mounted read-only at `targetRoot`. Zero binaries, scripts, or libraries from the
+ * untrusted Point are ever executed, and symlinks are never followed outside `targetRoot`.
+ */
+function buildOfflineCollectorScript(config: PointSafeConfig, targetRoot: string): string {
+  const troot = shQuote(targetRoot);
+  const paths = config.scanPaths
+    .map((p) => `${targetRoot}${p.startsWith("/") ? p : `/${p}`}`)
+    .map(shQuote)
+    .join(" ");
+  const maxBytes = Math.max(1024, positiveInt(config.maxFileBytes, 128 * 1024));
+  const maxFiles = Math.max(50, positiveInt(config.maxFiles, 2500));
+  const maxTotalBytes = Math.max(1024, positiveInt(config.maxTotalCandidateBytes, 4 * 1024 * 1024));
+  const pruneTerms = config.ignoreGlobs
+    .map((glob) => (glob.startsWith("/") ? `${targetRoot}${glob}` : glob))
+    .map((glob) => `-path ${shQuote(glob)}`)
+    .join(" -o ");
+  const findPrune = pruneTerms ? `\\( ${pruneTerms} \\) -prune -o ` : "";
+
+  return `#!/bin/sh
+set +e
+
+TROOT=${troot}
+WE_MOUNTED=0
+
+blob() {
+  if command -v base64 >/dev/null 2>&1; then
+    printf 'b64:%s' "$(base64 | tr -d '\\r\\n')"
+  elif command -v od >/dev/null 2>&1; then
+    printf 'hex:%s' "$(od -An -tx1 | tr -d ' \\n')"
+  else
+    printf 'b64:'
+  fi
+}
+
+enc() {
+  printf '%s' "$1" | blob
+}
+
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum < "$1" 2>/dev/null | awk '{print $1}'
+  elif command -v sha1sum >/dev/null 2>&1; then
+    sha1sum < "$1" 2>/dev/null | awk '{print $1}'
+  else
+    printf 'unavailable'
+  fi
+}
+
+is_binary() {
+  if command -v od >/dev/null 2>&1; then
+    head -c 512 "$1" 2>/dev/null | od -An -tx1 2>/dev/null | tr -s ' ' '\\012' | grep -qx '00'
+  else
+    return 1
+  fi
+}
+
+mkdir -p "$TROOT" 2>/dev/null || true
+
+# Check if Virtax already mounted mountAt; enforce read-only/nosuid/nodev/noexec if possible.
+MOUNT_LINE=$(awk -v m="$TROOT" '$2 == m {print $0; exit}' /proc/mounts 2>/dev/null || true)
+if [ -n "$MOUNT_LINE" ]; then
+  mount -o remount,ro,nosuid,nodev,noexec "$TROOT" 2>/dev/null || true
+else
+  # Fallback: find a non-root virtio/scsi block device and mount read-only.
+  ROOT_DEV=$(awk '$2 == "/" {print $1; exit}' /proc/mounts 2>/dev/null || true)
+  for dev in /dev/vd[b-z] /dev/vd[b-z][0-9] /dev/sd[b-z] /dev/sd[b-z][0-9]; do
+    [ -b "$dev" ] || continue
+    [ "$dev" = "$ROOT_DEV" ] && continue
+    if mount -o ro,nosuid,nodev,noexec "$dev" "$TROOT" 2>/dev/null; then
+      if [ -d "$TROOT/etc" ] || [ -d "$TROOT/bin" ] || [ -d "$TROOT/usr" ]; then
+        WE_MOUNTED=1
+        break
+      fi
+      umount "$TROOT" 2>/dev/null || true
+    fi
+  done
+fi
+
+if [ ! -d "$TROOT/etc" ] && [ ! -d "$TROOT/bin" ] && [ ! -d "$TROOT/usr" ]; then
+  echo "PS|ERR|MOUNT_FAILED|target disk not mounted at $TROOT" >&2
+  exit 1
+fi
+
+echo "PS|MODE|offline-disk"
+
+HOST_NAME="offline-target"
+if [ -f "$TROOT/etc/hostname" ] && [ ! -L "$TROOT/etc/hostname" ]; then
+  HOST_NAME=$(head -n 1 "$TROOT/etc/hostname" 2>/dev/null | tr -d '\\r\\n')
+  [ -z "$HOST_NAME" ] && HOST_NAME="offline-target"
+fi
+echo "PS|HOST|$(enc "$HOST_NAME")"
+
+OS_NAME="unknown"
+if [ -f "$TROOT/etc/os-release" ] && [ ! -L "$TROOT/etc/os-release" ]; then
+  OS_NAME=$(grep -m1 '^PRETTY_NAME=' "$TROOT/etc/os-release" 2>/dev/null | cut -d= -f2- | tr -d '"')
+fi
+[ -z "$OS_NAME" ] && OS_NAME="unknown"
+echo "PS|OS|$(enc "$OS_NAME")"
+echo "PS|KERNEL|$(enc "offline-disk")"
+echo "PS|ARCH|$(enc "$(uname -m 2>/dev/null || printf unknown)")"
+
+# --- Air-gap probe from trusted inspector VM (best-effort) ---
+DNS_BLOCKED=unknown
+if command -v nslookup >/dev/null 2>&1; then
+  nslookup -timeout=2 example.com >/dev/null 2>&1 && DNS_BLOCKED=false || DNS_BLOCKED=true
+elif command -v getent >/dev/null 2>&1; then
+  getent hosts example.com >/dev/null 2>&1 && DNS_BLOCKED=false || DNS_BLOCKED=true
+fi
+OUT_BLOCKED=unknown
+if command -v wget >/dev/null 2>&1; then
+  wget -q -T 2 -O /dev/null http://1.1.1.1 >/dev/null 2>&1 && OUT_BLOCKED=false || OUT_BLOCKED=true
+elif command -v curl >/dev/null 2>&1; then
+  curl -sf --max-time 2 http://1.1.1.1 >/dev/null 2>&1 && OUT_BLOCKED=false || OUT_BLOCKED=true
+elif command -v nc >/dev/null 2>&1; then
+  nc -z -w 2 1.1.1.1 80 >/dev/null 2>&1 && OUT_BLOCKED=false || OUT_BLOCKED=true
+fi
+echo "PS|AIRGAP|$DNS_BLOCKED|$OUT_BLOCKED"
+
+# --- Offline package database reads (zero untrusted binaries executed) ---
+if [ -f "$TROOT/lib/apk/db/installed" ] && [ ! -L "$TROOT/lib/apk/db/installed" ]; then
+  awk '/^P:/{p=substr($0,3)} /^V:/{v=substr($0,3); if(p!=""){print p "\\t" v; p=""; v=""}}' "$TROOT/lib/apk/db/installed" 2>/dev/null | head -n 1000 | while IFS="$(printf '\\t')" read -r pkg ver; do
+    [ -n "$pkg" ] || continue
+    echo "PS|PKG|apk|$(enc "$pkg")|$(enc "$ver")"
+  done
+elif [ -f "$TROOT/var/lib/dpkg/status" ] && [ ! -L "$TROOT/var/lib/dpkg/status" ]; then
+  awk '/^Package: /{p=substr($0,10)} /^Version: /{v=substr($0,10)} /^Status: .* installed/{inst=1} /^$/{if(inst && p!=""){print p "\\t" v}; p=""; v=""; inst=0} END{if(inst && p!=""){print p "\\t" v}}' "$TROOT/var/lib/dpkg/status" 2>/dev/null | head -n 1000 | while IFS="$(printf '\\t')" read -r pkg ver; do
+    [ -n "$pkg" ] || continue
+    echo "PS|PKG|dpkg|$(enc "$pkg")|$(enc "$ver")"
+  done
+fi
+
+# --- Offline files, configs, sensitive artifacts (never follow symlinks) ---
+COUNT=0
+TOTAL_BYTES=0
+set --
+for root in ${paths}; do
+  [ -d "$root" ] && [ ! -L "$root" ] && set -- "$@" "$root"
+done
+if [ "$#" -gt 0 ]; then
+  find "$@" -xdev ${findPrune}-type f -print 2>/dev/null | while IFS= read -r cand_f; do
+    [ -L "$cand_f" ] && continue
+    rel=\${cand_f#"$TROOT"}
+    case "$rel" in
+      *.env|*.env.*|*/.env|*/.env.*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*id_dsa*|*.pem|*.key|*.p12|*.npmrc|*.pypirc|*.netrc|*credentials*|*secrets*|*/.aws/*|*/.kube/*|*/.docker/config.json|*/.ssh/*|/app/*|/opt/*|/root/*|/home/*)
+        printf '0|%s\\n' "$cand_f"
+        ;;
+      *)
+        printf '1|%s\\n' "$cand_f"
+        ;;
+    esac
+  done | sort | while IFS= read -r entry; do
+    f=\${entry#?|}
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    rel=\${f#"$TROOT"}
+    [ -n "$rel" ] || continue
+    COUNT=$((COUNT + 1))
+    [ "$COUNT" -gt ${maxFiles} ] && break
+    size=$( { wc -c < "$f"; } 2>/dev/null | tr -d ' ')
+    case "$size" in ''|*[!0-9]*) continue ;; esac
+    mode=$(stat -c '%a' "$f" 2>/dev/null || ls -ld "$f" 2>/dev/null | awk '{print $1}')
+    sha=$( { hash_file "$f"; } 2>/dev/null)
+    echo "PS|FILE|$(enc "$rel")|$size|$(enc "$mode")|$(enc "$sha")"
+
+    if [ "$size" -gt 0 ] && [ "$size" -le ${maxBytes} ]; then
+      [ $((TOTAL_BYTES + size)) -le ${maxTotalBytes} ] || continue
+      case "$rel" in
+        *.env|*.env.*|*/.env|*/.env.*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*id_dsa*|*.pem|*.key|*.p12|*.npmrc|*.pypirc|*.netrc|*credentials*|*secrets*|*.bash_history|*.zsh_history|*.ash_history|*/.aws/*|*/.kube/*|*/.docker/config.json|*/.ssh/*|/etc/*.conf|/etc/*.cfg|/etc/*.ini|/etc/*.json|/etc/*.yaml|/etc/*.yml|/etc/passwd|/etc/shadow|/etc/group|/etc/gshadow|/etc/sudoers|/etc/sudoers.d/*|/etc/hosts|/etc/hostname|/etc/ssh/*|/app/*|/opt/*)
+          if is_binary "$f"; then
+            : # Skip binary files
+          else
+            fb64=$(head -c ${maxBytes} "$f" 2>/dev/null | blob)
+            case "$fb64" in
+              b64:|hex:|'') ;;
+              *)
+                TOTAL_BYTES=$((TOTAL_BYTES + size))
+                echo "PS|SECCAND|file|$(enc "$rel")|$(enc "\${mode:-unknown}")|$fb64"
+                ;;
+            esac
+          fi
+          ;;
+      esac
+    fi
+  done
+fi
+
+# --- Offline SUID/SGID binaries ---
+set --
+for sdir in "$TROOT/bin" "$TROOT/sbin" "$TROOT/usr/bin" "$TROOT/usr/sbin" "$TROOT/usr/local" "$TROOT/opt" "$TROOT/app"; do
+  [ -d "$sdir" ] && [ ! -L "$sdir" ] && set -- "$@" "$sdir"
+done
+if [ "$#" -gt 0 ]; then
+  find "$@" -xdev -type f \\( -perm -4000 -o -perm -2000 \\) 2>/dev/null | head -n 200 | while IFS= read -r s; do
+    [ -L "$s" ] && continue
+    echo "PS|SUID|$(enc "\${s#"$TROOT"}")"
+  done
+fi
+
+# --- Offline SSH authorized_keys count ---
+AK_COUNT=0
+for ak in "$TROOT/root/.ssh/authorized_keys" "$TROOT/home/"*"/.ssh/authorized_keys"; do
+  if [ -f "$ak" ] && [ ! -L "$ak" ]; then
+    n=$(grep -c -E -v '^[[:space:]]*(#|$)' "$ak" 2>/dev/null) || n=0
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    AK_COUNT=$((AK_COUNT + n))
+  fi
+done
+echo "PS|AUTHKEYS|$AK_COUNT"
+
+# --- Offline cron files ---
+for cf in "$TROOT/etc/crontab" "$TROOT/etc/cron.d/"* "$TROOT/var/spool/cron/crontabs/"*; do
+  [ -f "$cf" ] && [ ! -L "$cf" ] && echo "PS|CRON|$(enc "\${cf#"$TROOT"}")"
+done
+
+if [ "$WE_MOUNTED" = "1" ]; then
+  umount "$TROOT" 2>/dev/null || true
+fi
 
 echo "PS|DONE|OK"
 `;

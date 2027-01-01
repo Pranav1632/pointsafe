@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import type { Client, Device, DiskId, Machine, Network, OciMachine, OciPoint, Point } from "virtax";
+import { MiB, type Client, type Device, type DiskId, type Machine, type Network, type OciMachine, type OciPoint, type Point } from "virtax";
 import { sanitizeInline } from "../scan/redact.js";
 import { POINTSAFE_LABEL_KEY } from "./network.js";
 
 const RUN_LABEL_KEY = "pointsafe/run";
+export const OFFLINE_TARGET_MOUNT = "/mnt/pointsafe-target";
 
 export interface AirGapCheck {
   readonly egressConfiguredFalse: boolean;
@@ -20,6 +21,8 @@ export interface EphemeralClone {
   readonly runId: string;
   readonly bootDurationMs: number;
   readonly airGap: AirGapCheck;
+  /** True when inspecting a copied Point disk from a separate clean trusted inspector VM. */
+  readonly offlineDisk?: boolean;
 }
 
 export interface CleanupResult {
@@ -249,6 +252,133 @@ export async function bootAirGappedClone(
         egressConfiguredFalse: verifyCloneEgressDisabled(machine),
         networkId: network.id,
       },
+    };
+  } catch (err) {
+    await cleanupRun();
+    throw err;
+  }
+}
+
+/**
+ * Boots a clean, trusted inspector OCI VM (never booting the untrusted Point!) and attaches
+ * a copy of the Point's boot disk (plus any extra block disks) at `OFFLINE_TARGET_MOUNT` so
+ * inspection tools run strictly from the trusted inspector image.
+ *
+ * Source Point and its frozen disks are never mutated. Live `/proc` memory is intentionally
+ * unavailable in this mode because no binary from the untrusted Point ever executes.
+ */
+export async function bootTrustedOfflineInspector(
+  client: Client,
+  pointRef: string | Point,
+  network: Network,
+  options: { label?: string; inspectorImage?: string; signal?: AbortSignal } = {},
+): Promise<EphemeralClone> {
+  const started = performance.now();
+  const fetched = typeof pointRef === "string" ? await client.point.get(pointRef as never) : pointRef;
+  const ready = await client.waitForReady(fetched, { ...(options.signal ? { signal: options.signal } : {}) });
+
+  if (!isOciPoint(ready)) {
+    throw new Error(`Point ${ready.id} is kind "${ready.kind}". PointSafe offline-disk mode currently supports OCI Points only.`);
+  }
+
+  const targetBootDiskId = ready.disks["boot"];
+  if (!targetBootDiskId) {
+    throw new Error(`Point ${ready.id} has no "boot" disk recorded.`);
+  }
+
+  const runId = shortRunId();
+  const copiedDiskIds: DiskId[] = [];
+  let machine: OciMachine | undefined;
+  let cleanedUp = false;
+
+  const cleanupRun = async () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (machine) {
+      await cleanupAndSweep(client, machine, copiedDiskIds, runId).catch(() => {});
+    } else {
+      await sweepRunResources(client, runId).catch(() => {});
+    }
+  };
+
+  try {
+    // 1. Copy the untrusted Point's boot disk (never mutate or boot the original).
+    const targetCopy = await client.disk.copy(
+      targetBootDiskId,
+      {
+        name: `pointsafe-offline-target-${runId}`,
+        labels: { [POINTSAFE_LABEL_KEY]: "ephemeral-disk", [RUN_LABEL_KEY]: runId },
+      },
+      { wait: true, ...(options.signal ? { signal: options.signal } : {}) },
+    );
+    copiedDiskIds.push(targetCopy.id);
+
+    // 2. Provision a fresh clean trusted inspector boot disk from a known OCI image.
+    const imageRef = options.inspectorImage?.trim() || "docker.io/library/alpine:3.21";
+    const inspectorImg = await client.image.oci(imageRef, {
+      name: `pointsafe-inspector-boot-${runId}`,
+      labels: { [POINTSAFE_LABEL_KEY]: "ephemeral-disk", [RUN_LABEL_KEY]: runId },
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    copiedDiskIds.push(inspectorImg.disk);
+
+    // 3. Attach the untrusted disk copy as a secondary block device on the air-gapped inspector.
+    const devices: Device[] = [
+      client.machine.device.block({
+        name: "inspect-target",
+        disk: targetCopy.id,
+        mountAt: OFFLINE_TARGET_MOUNT,
+      }),
+      client.machine.device.net({
+        name: "eth0",
+        network,
+        egress: false,
+      }),
+    ];
+
+    const created = await client.machine.create(
+      {
+        name: `pointsafe-inspector-${options.label ?? "offline"}-${runId}`,
+        from: inspectorImg,
+        cpus: 1,
+        memory: MiB(512),
+        args: ["sh", "-c", "sleep 3600"],
+        devices,
+        labels: {
+          [POINTSAFE_LABEL_KEY]: "ephemeral-clone",
+          "pointsafe/source-point": ready.id,
+          "pointsafe/mode": "offline-disk",
+          [RUN_LABEL_KEY]: runId,
+        },
+      },
+      { wait: true, ...(options.signal ? { signal: options.signal } : {}) },
+    );
+
+    if (!("arrived" in created)) {
+      const stuck = "calledOff" in created ? created.calledOff : created.overtaken;
+      const reason = "calledOff" in created ? `${created.doing}: ${created.why}` : "overtaken before running";
+      cleanedUp = true;
+      const cleaned = await cleanupAndSweep(client, stuck, copiedDiskIds, runId);
+      const incomplete = !cleaned.machineRemoved || cleaned.disksLeft.length > 0;
+      throw new Error(
+        `Failed to boot trusted offline inspector for ${sanitizeInline(ready.id)}: ${reason}${incomplete ? " (cleanup incomplete)" : ""}`,
+      );
+    }
+
+    machine = created.arrived as OciMachine;
+    const bootDurationMs = Math.round(performance.now() - started);
+
+    return {
+      point: ready,
+      machine,
+      copiedDiskIds,
+      runId,
+      bootDurationMs,
+      airGap: {
+        egressConfiguredFalse: verifyCloneEgressDisabled(machine),
+        networkId: network.id,
+      },
+      offlineDisk: true,
     };
   } catch (err) {
     await cleanupRun();

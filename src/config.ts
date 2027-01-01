@@ -28,6 +28,10 @@ export interface PointSafeConfig {
   readonly failOnNewPort: boolean;
   readonly failOnNewSuid: boolean;
   readonly keep: boolean;
+  /** Inspect copied Point disk read-only from a separate clean trusted inspector VM (never boots untrusted Point code). */
+  readonly offlineDisk: boolean;
+  /** Clean OCI image reference used for the trusted inspector VM when `offlineDisk` is enabled. */
+  readonly inspectorImage: string;
   readonly inspectNetworkName: string;
 }
 
@@ -52,6 +56,8 @@ export const DEFAULT_CONFIG: PointSafeConfig = {
   failOnNewPort: false,
   failOnNewSuid: false,
   keep: false,
+  offlineDisk: false,
+  inspectorImage: "docker.io/library/alpine:3.21",
   inspectNetworkName: "pointsafe-airgap",
 };
 

@@ -22,7 +22,7 @@ import { renderText } from "./report/text.js";
 import { scanPointState } from "./scan/engine.js";
 import { sanitizeInline } from "./scan/redact.js";
 import { createPerCloneNetwork, removeInspectionNetworkIfEmpty } from "./virtax/network.js";
-import { bootAirGappedClone, cleanupCloneWithSweep } from "./virtax/runner.js";
+import { bootAirGappedClone, bootTrustedOfflineInspector, cleanupCloneWithSweep } from "./virtax/runner.js";
 
 export interface RunOptions {
   readonly mode: "diff" | "scan" | "inspect";
@@ -46,11 +46,19 @@ async function inspectOnePoint(
   let clone: Awaited<ReturnType<typeof bootAirGappedClone>> | undefined;
   let collectMs = 0;
   try {
-    clone = await bootAirGappedClone(client, pointId, network, {
-      label: role,
-      ...(signal ? { signal } : {}),
+    clone = config.offlineDisk
+      ? await bootTrustedOfflineInspector(client, pointId, network, {
+          label: role,
+          inspectorImage: config.inspectorImage,
+          ...(signal ? { signal } : {}),
+        })
+      : await bootAirGappedClone(client, pointId, network, {
+          label: role,
+          ...(signal ? { signal } : {}),
+        });
+    const collected = await collectFromClone(client, clone.machine, clone.point.id, config, signal, {
+      offlineDisk: Boolean(clone.offlineDisk),
     });
-    const collected = await collectFromClone(client, clone.machine, clone.point.id, config, signal);
     collectMs = collected.durationMs;
     const timing: PointTiming = {
       pointId: clone.point.id,
@@ -193,6 +201,8 @@ Options:
   --fail-on-new-port                         Exit 1 if PointDiff sees new listening port
   --fail-on-new-suid                         Exit 1 if PointDiff sees new SUID/SGID binary
   --include-proc-mem                         Scan bounded live /proc/*/mem regions (heap, stack, anon)
+  --offline-disk                             Inspect copied Point disk read-only from a separate clean inspector VM
+  --inspector-image <ref>                    Trusted OCI image for --offline-disk (default: docker.io/library/alpine:3.21)
   --network <name>                           Inspection network name (default: pointsafe-airgap)
   --keep                                     Keep temporary clone VM for manual inspection
   --llm                                      (explain) Send redacted report JSON to configured LLM
@@ -220,6 +230,8 @@ export interface ParsedArgs {
   failOnNewPort: boolean;
   failOnNewSuid: boolean;
   includeProcMem: boolean;
+  offlineDisk: boolean;
+  inspectorImage?: string;
   network?: string;
   keep: boolean;
   llm: boolean;
@@ -255,6 +267,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let failOnNewPort = false;
   let failOnNewSuid = false;
   let includeProcMem = false;
+  let offlineDisk = false;
+  let inspectorImage: string | undefined;
   let network: string | undefined;
   let keep = false;
   let llm = false;
@@ -299,6 +313,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       failOnNewSuid = true;
     } else if (arg === "--include-proc-mem") {
       includeProcMem = true;
+    } else if (arg === "--offline-disk") {
+      offlineDisk = true;
+    } else if (arg === "--inspector-image" || arg.startsWith("--inspector-image=")) {
+      const taken = takeValue(argv, i, "--inspector-image");
+      inspectorImage = taken.value;
+      i = taken.next;
     } else if (arg === "--network" || arg.startsWith("--network=")) {
       const taken = takeValue(argv, i, "--network");
       network = taken.value;
@@ -348,6 +368,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     failOnNewPort,
     failOnNewSuid,
     includeProcMem,
+    offlineDisk,
+    inspectorImage,
     network,
     keep,
     llm,
@@ -521,6 +543,8 @@ async function main(): Promise<void> {
         failOnNewPort: parsed.failOnNewPort,
         failOnNewSuid: parsed.failOnNewSuid,
         includeProcMem: parsed.includeProcMem,
+        offlineDisk: parsed.offlineDisk,
+        ...(parsed.inspectorImage ? { inspectorImage: parsed.inspectorImage } : {}),
         keep: parsed.keep,
         ...(parsed.network ? { inspectNetworkName: parsed.network } : {}),
       },

@@ -1,6 +1,7 @@
 import type { Client, OciMachine } from "virtax";
 import type { PointSafeConfig } from "../config.js";
 import { sanitizeBlock, sanitizeInline } from "../scan/redact.js";
+import { OFFLINE_TARGET_MOUNT } from "../virtax/runner.js";
 import { buildCollectorScript } from "./script.js";
 import type {
   CollectedState,
@@ -329,6 +330,14 @@ export function parseCollectorOutput(pointId: string, rawStdout: string): {
         if (path) cronFiles.push(path);
         break;
       }
+      case "MODE": {
+        if (parts[2] === "offline-disk") {
+          warnings.push(
+            "Offline-disk mode inspected the copied Point disk from a separate trusted inspector VM; live /proc, environ, cmdline, ports, and /proc/PID/mem were not collected.",
+          );
+        }
+        break;
+      }
       case "DONE":
         sawDone = true;
         break;
@@ -364,21 +373,26 @@ export function parseCollectorOutput(pointId: string, rawStdout: string): {
   };
 }
 
-/** Uploads and executes the collector inside an air-gapped clone via `machine.exec`. */
+/** Uploads and executes the collector inside an air-gapped clone (or trusted offline inspector VM) via `machine.exec`. */
 export async function collectFromClone(
   client: Client,
   machine: OciMachine,
   pointId: string,
   config: PointSafeConfig,
   signal?: AbortSignal,
+  options: { offlineDisk?: boolean } = {},
 ): Promise<CollectionResult> {
   const started = performance.now();
-  const script = buildCollectorScript(config);
+  const offlineDisk = Boolean(options.offlineDisk);
+  const script = buildCollectorScript(config, offlineDisk ? { offlineTargetRoot: OFFLINE_TARGET_MOUNT } : {});
   const scriptPath = "/tmp/.pointsafe-collect.sh";
 
   await client.machine.fs.write(machine, scriptPath, script, { user: "0" });
   try {
-    const ran = await client.machine.exec(machine, ["sh", scriptPath], {
+    const cmd = offlineDisk
+      ? ["env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "sh", scriptPath]
+      : ["sh", scriptPath];
+    const ran = await client.machine.exec(machine, cmd, {
       user: "0",
       timeout: config.execTimeoutSeconds,
       ...(signal ? { signal } : {}),
