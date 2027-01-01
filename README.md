@@ -460,7 +460,10 @@ pointsafe mcp [--root <dir>] [--db <path>] [--disable-llm]
 | `--network <prefix>` | `scan`, `diff`, `inspect` | Per-clone isolation network prefix (default: `pointsafe-airgap`) |
 | `--keep` | `scan`, `diff`, `inspect` | Retain ephemeral clone VM for manual forensics |
 | `--llm` | `explain`, `agent ask` | Opt in to sending **redacted** JSON context to an LLM |
-| `--provider <name>` | `explain`, `agent ask` | `auto` (default), `openai`, `anthropic`, or keyless localhost `ollama` |
+| `--provider <name>` | `explain`, `agent ask` | `auto` (default), `openai`, `anthropic`, keyless localhost `ollama`, or opt-in `boxd-codex` (`agent ask` only) |
+| `--boxd-machine <name>` | `agent ask` | Boxd machine name/ID for `--provider boxd-codex` (or set `BOXD_MACHINE`) |
+| `--boxd-session <id>` | `agent ask` | Optional open Boxd agent session ID |
+| `--boxd-harness <name>` | `agent ask` | Boxd harness: `codex` (default), `claude-code`, or `antigravity` |
 | `--model <name>` | `explain`, `agent ask` | Override default model (`gpt-4o-mini`, `claude-3-5-sonnet-latest` / `claude-sonnet-4-20250514`, `llama3.2`) |
 | `--base-url <url>` | `explain`, `agent ask` | HTTPS endpoint (or HTTP on `127.0.0.1` / `localhost` / `::1`); embedded credentials rejected |
 | `--db <path>` | `agent`, `mcp` | SQLite database path (default: `.pointsafe/agent.db`) |
@@ -549,7 +552,8 @@ PointSafe includes a production-style persistent, contextual report agent (`src/
 - **Persistent triage workflow:** Operator statuses (`open`, `rotating`, `accepted`, `resolved`) and notes survive across CLI runs, MCP calls, and subsequent scans of the same fingerprint.
 - **Contextual intents (offline default):**
   - `summary` · `memory` (live `/proc` & heap RAM hits) · `drift` (ports/SUID/cron/modes) · `airgap` (isolation & cleanup) · `history` (cross-scan delta) · `finding` (by `PSF-###`, hex fingerprint, or keyword) · `triage-update` (`mark PSF-009 as rotating note: SEC-42`) · `remediation` (`P0`–`P3` with saved statuses) · `follow-up` (resolves `"it"`, `"that"`, `"them"` from persisted session citations).
-- **Optional LLM mode:** `--llm` supports `openai`, `anthropic`, and **keyless localhost `ollama`** (`http://127.0.0.1:11434/v1`, no `Authorization` header sent when no key is set). Sends only redacted report JSON, recent turns, and the deterministic offline draft; scrubs echoed API keys from responses.
+- **Optional LLM mode:** `--llm` supports `openai`, `anthropic`, **keyless localhost `ollama`** (`http://127.0.0.1:11434/v1`), and **opt-in `boxd-codex`** (runs `boxd agent run` with `shell: false`, stdin-only redacted context, `--max-steps 1`, strict read-only `--instructions`, no API key needed — verified live on `weak-frost` in `14s`). Sends only redacted report JSON/context, recent turns, and the deterministic offline draft; scrubs echoed secrets/keys.
+- **False-resolution safeguard:** Comparing a live-clone report against a newer `--offline-disk` report flags skipped `proc-environ`/`proc-cmdline`/`proc-mem` fingerprints as **not inspected (`NOT confirmed resolved`)** instead of claiming they were fixed.
 
 ---
 
@@ -574,7 +578,7 @@ PointSafe includes a production-style persistent, contextual report agent (`src/
 | `pointsafe_scan_point` | No | Boot isolated air-gapped clone, scan disk + `/proc` (+ optional RAM), clean up |
 | `pointsafe_diff_points` | No | Diff two Virtax Points on distinct isolated networks, clean up |
 | `pointsafe_inspect_point` | No | Combined scan + diff + optional explain + write report (`html`/`sarif`/`json`/`md`/`text`) |
-| `pointsafe_agent_ask` | No | Ask the persistent SQLite agent with multi-turn session memory & cross-scan context |
+| `pointsafe_agent_ask` | No | Ask the persistent SQLite agent with multi-turn session memory & cross-scan context (supports `boxd-codex`, blocked by `--disable-llm`) |
 | `pointsafe_agent_history` | Yes | Inspect stored reports, sessions, messages, triage statuses, and fingerprint history |
 | `pointsafe_agent_mark_finding` | No | Persist `open` / `rotating` / `accepted` / `resolved` + note for a SHA-256 fingerprint |
 

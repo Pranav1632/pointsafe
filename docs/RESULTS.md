@@ -172,6 +172,7 @@ Found 3 live runtime finding(s) (1 heap/RAM-only proc-mem) invisible to static d
 | **Local CLI / MCP / Agent / All-Rule E2E** | **`138` checks PASS**, **`20` synthetic findings** across all 12 rules + 3 artifacts + unknown-key scorer + `proc-mem` × 5 formats, **`0` leaks** |
 | **Real spawned `dist/cli.js mcp` stdio** | `8` tools exposed, relative `report_path` containment, `--root` traversal denied, `--disable-llm` enforced, persistent multi-turn SQLite memory verified |
 | **Keyless local Ollama (`llama3.2:1b`)** | `EXIT=0`, **`6,624 ms`**, `mode=llm`, SQLite persisted *(after payload compaction, `max_tokens`, and `60s` Ollama default timeout fix; note `1B` model itself gave a conservative refusal on the word "secret" — use `llama3.2:3b`+ or OpenAI/Anthropic for richer narrative)* |
+| **Opt-in `boxd-codex` on `weak-frost`** | `EXIT=0`, **`14s`**, `mode=llm`, `provider="boxd-codex"`, `boxdSessionId="8c27dd8a8fbb4425b4ada7d25ed44f5e"`, `shell: false`, stdin-only redacted prompt, `--max-steps 1`, clean 2-bullet answer explaining `PSF-013` (`awk` PID 15 anon memory) & first fix |
 | **Previous live receipt (for history)** | Run [`53159173782`](https://github.com/Pranav1632/pointsafe/actions/runs/53159173782) (`f05d1f4`, `1m53s`): Proof A `3306 ms` / `13` findings / `19` drift, Proof B blocked, Proof C `3482 ms` / `10` findings / `11` drift |
 
 ---
@@ -179,7 +180,8 @@ Found 3 live runtime finding(s) (1 heap/RAM-only proc-mem) invisible to static d
 ## 7. Known Gaps & Honest Caveats
 
 - `VIRTAX_API`, `VIRTAX_API_KEY`, `OPENAI_API_KEY`, and `ANTHROPIC_API_KEY` were not set on the local dev machine; real Virtax API key testing ran inside GitHub Actions `53161919379` against the live single-node Virtax KVM cluster.
-- `offline-report.json` currently logs its scope warning twice (once per inspector VM — baseline and target).
+- `offline-report.json` in run `53161919379` logged its scope warning twice (fixed afterward by deduplicating `warnings` in `buildReport`).
+- Comparing a live scan against a newer `--offline-disk` scan now separates skipped live `/proc` fingerprints under `notInspectedLiveFingerprints` (`NOT confirmed resolved`) rather than reporting them as resolved.
 - `node:sqlite` emits an `ExperimentalWarning` on Node `22.13+` (unflagged) and requires `--experimental-sqlite` on older Node `22.5–22.12`.
 - On hosted `weak-frost.boxd.sh`, `selftest.sh` currently runs the older deployed commit (`8125d8a`, `57/57` tests) until synced to the latest `main`.
 - PointSafe is **not** a CVE scanner, malware detector, or complete security guarantee.
