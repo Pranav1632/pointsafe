@@ -244,7 +244,19 @@ for root in ${paths}; do
   [ -d "$root" ] && set -- "$@" "$root"
 done
 if [ "$#" -gt 0 ]; then
-  find "$@" -xdev ${findPrune}-type f -print 2>/dev/null | while IFS= read -r f; do
+  # Prioritize high-value secret/app/user paths before generic system files so maxFiles and
+  # maxTotalCandidateBytes caps cannot starve real secrets in large /etc or /usr/local trees.
+  find "$@" -xdev ${findPrune}-type f -print 2>/dev/null | while IFS= read -r cand_f; do
+    case "$cand_f" in
+      *.env|*.env.*|*/.env|*/.env.*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*id_dsa*|*.pem|*.key|*.p12|*.npmrc|*.pypirc|*.netrc|*credentials*|*secrets*|*/.aws/*|*/.kube/*|*/.docker/config.json|*/.ssh/*|/app/*|/opt/*|/root/*|/home/*)
+        printf '0|%s\\n' "$cand_f"
+        ;;
+      *)
+        printf '1|%s\\n' "$cand_f"
+        ;;
+    esac
+  done | sort | while IFS= read -r entry; do
+    f=\${entry#?|}
     COUNT=$((COUNT + 1))
     [ "$COUNT" -gt ${maxFiles} ] && break
     size=$( { wc -c < "$f"; } 2>/dev/null | tr -d ' ')
@@ -257,7 +269,7 @@ if [ "$#" -gt 0 ]; then
     if [ "$size" -gt 0 ] && [ "$size" -le ${maxBytes} ]; then
       [ $((TOTAL_BYTES + size)) -le ${maxTotalBytes} ] || continue
       case "$f" in
-        *.env|*.env.*|*/.env|*/.env.*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*.pem|*.key|*.p12|*.npmrc|*.pypirc|*.netrc|*credentials*|*secrets*|*.bash_history|*.zsh_history|*.ash_history|*/.aws/*|*/.kube/*|*/.docker/config.json|*/.ssh/*|/etc/*.conf|/etc/*.cfg|/etc/*.ini|/etc/*.json|/etc/*.yaml|/etc/*.yml|/etc/passwd|/etc/shadow|/etc/group|/etc/gshadow|/etc/sudoers|/etc/sudoers.d/*|/etc/hosts|/etc/hostname|/etc/ssh/*|/app/*|/opt/*)
+        *.env|*.env.*|*/.env|*/.env.*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*id_dsa*|*.pem|*.key|*.p12|*.npmrc|*.pypirc|*.netrc|*credentials*|*secrets*|*.bash_history|*.zsh_history|*.ash_history|*/.aws/*|*/.kube/*|*/.docker/config.json|*/.ssh/*|/etc/*.conf|/etc/*.cfg|/etc/*.ini|/etc/*.json|/etc/*.yaml|/etc/*.yml|/etc/passwd|/etc/shadow|/etc/group|/etc/gshadow|/etc/sudoers|/etc/sudoers.d/*|/etc/hosts|/etc/hostname|/etc/ssh/*|/app/*|/opt/*)
           if is_binary "$f"; then
             : # Skip binary files
           else

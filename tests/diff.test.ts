@@ -282,5 +282,20 @@ describe("PointDiff engine", () => {
       }),
     );
     assert.equal(siblingHostChange.files.modified.length, 1);
+
+    // Permission-only changes to /etc/hosts or /etc/hostname must never be swallowed.
+    const modeOnlyHostsChange = diffPoints(
+      emptyState({
+        hostname: "clone-a",
+        files: [{ path: "/etc/hosts", size: 20, mode: "644", sha256: "h1", textPreview: "127.0.0.1 clone-a\n" }],
+      }),
+      emptyState({
+        hostname: "clone-b",
+        files: [{ path: "/etc/hosts", size: 20, mode: "666", sha256: "h2", textPreview: "127.0.0.1 clone-b\n" }],
+      }),
+    );
+    assert.equal(modeOnlyHostsChange.files.modified.length, 1);
+    assert.equal(modeOnlyHostsChange.files.modified[0]!.beforeMode, "644");
+    assert.equal(modeOnlyHostsChange.files.modified[0]!.afterMode, "666");
   });
 });

@@ -300,6 +300,7 @@ export function diffPoints(baseline: CollectedState, target: CollectedState): Po
       // Ignore Virtax's automatic per-clone hostname rewrite in /etc/hostname and /etc/hosts
       // while still flagging any real changes to either file.
       if (
+        prev.mode === f.mode &&
         prev.textPreview !== undefined &&
         f.textPreview !== undefined &&
         normalizeSelfHost(path, prev.textPreview, baseline.hostname) ===

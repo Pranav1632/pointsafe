@@ -178,6 +178,9 @@ describe("collector parser", () => {
     assert.ok(memScript.includes("131072"));
     assert.ok(memScript.includes("PAGE_SIZE="));
     assert.ok(memScript.includes("skip=\"$skip_pages\""));
+    assert.ok(memScript.includes("printf '0|%s\\n'"));
+    assert.ok(memScript.includes("*id_dsa*"));
+    assert.ok(memScript.includes("done | sort | while IFS= read -r entry; do"));
   });
 
   it("parses encoded proc-mem candidate records with hostile process/region metadata", () => {
