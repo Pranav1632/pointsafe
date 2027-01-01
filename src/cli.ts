@@ -12,6 +12,7 @@ import {
   type ExplainFormat,
   type ExplainProvider,
 } from "./explain/engine.js";
+import { runMcpStdioServer } from "./mcp/server.js";
 import { renderHtml } from "./report/html.js";
 import { renderJson } from "./report/json.js";
 import { renderMarkdown } from "./report/markdown.js";
@@ -179,6 +180,7 @@ Usage:
   pointsafe scan <point-id> [options]
   pointsafe inspect <target-point> [--baseline <baseline-point>] [options]
   pointsafe explain <report.json> [--format text|markdown|json] [--llm] [options]
+  pointsafe mcp [--root <dir>] [--disable-llm]
 
 Options:
   --format <text|json|markdown|html|sarif>   Output format (default: text)
@@ -193,6 +195,8 @@ Options:
   --provider <auto|openai|anthropic>         (explain) LLM provider (default: auto)
   --model <name>                             (explain) Override LLM model name
   --base-url <url>                           (explain) Override HTTPS (or localhost HTTP) API base URL
+  --root <dir>                               (mcp) Restrict report read/write paths to this directory
+  --disable-llm                              (mcp) Disallow llm=true calls in pointsafe_explain_report
   --help                                     Show help
 
 Environment:
@@ -218,6 +222,8 @@ export interface ParsedArgs {
   provider: ExplainProvider;
   model?: string;
   baseUrl?: string;
+  root?: string;
+  disableLlm: boolean;
   help: boolean;
 }
 
@@ -251,6 +257,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let provider: ExplainProvider = "auto";
   let model: string | undefined;
   let baseUrl: string | undefined;
+  let root: string | undefined;
+  let disableLlm = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -311,6 +319,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       const taken = takeValue(argv, i, "--base-url");
       baseUrl = taken.value;
       i = taken.next;
+    } else if (arg === "--root" || arg.startsWith("--root=")) {
+      const taken = takeValue(argv, i, "--root");
+      root = taken.value;
+      i = taken.next;
+    } else if (arg === "--disable-llm") {
+      disableLlm = true;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown flag "${sanitizeInline(arg)}". Run with --help for usage.`);
     } else if (!command) {
@@ -336,6 +350,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     provider,
     model,
     baseUrl,
+    root,
+    disableLlm,
     help,
   };
 }
@@ -411,7 +427,7 @@ export function resolveInvocation(parsed: ParsedArgs): Invocation {
     }
     throw new Error("Use runExplainCommand for explain invocations.");
   }
-  throw new Error(`Unknown command "${sanitizeInline(parsed.command ?? "")}". Expected diff, scan, inspect, or explain.`);
+  throw new Error(`Unknown command "${sanitizeInline(parsed.command ?? "")}". Expected diff, scan, inspect, explain, or mcp.`);
 }
 
 async function main(): Promise<void> {
@@ -419,6 +435,18 @@ async function main(): Promise<void> {
   if (parsed.help || !parsed.command) {
     console.log(usage());
     process.exit(parsed.help ? 0 : 2);
+    return;
+  }
+
+  if (parsed.command === "mcp") {
+    if (parsed.positionals.length !== 0) {
+      throw new Error("Usage: pointsafe mcp [--root <dir>] [--disable-llm]");
+    }
+    process.stderr.write("pointsafe-mcp-server ready on stdio\n");
+    await runMcpStdioServer({
+      ...(parsed.root ? { allowedRoot: parsed.root } : {}),
+      allowLlm: !parsed.disableLlm,
+    });
     return;
   }
 
