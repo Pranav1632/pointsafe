@@ -5,6 +5,13 @@ import { connect, type Client } from "virtax";
 import { collectFromClone } from "./collector/collect.js";
 import { DEFAULT_CONFIG, type OutputFormat, type PointSafeConfig, type Severity } from "./config.js";
 import { diffPoints } from "./diff/engine.js";
+import {
+  explainReport,
+  formatExplain,
+  loadReportFromFile,
+  type ExplainFormat,
+  type ExplainProvider,
+} from "./explain/engine.js";
 import { renderHtml } from "./report/html.js";
 import { renderJson } from "./report/json.js";
 import { renderMarkdown } from "./report/markdown.js";
@@ -165,12 +172,13 @@ export function formatReport(report: PointSafeReport, format: OutputFormat): str
 }
 
 function usage(): string {
-  return `PointSafe 0.1.0 — Security & live state inspection for Virtax Points
+  return `PointSafe 0.1.0 â€” Security & live state inspection for Virtax Points
 
 Usage:
   pointsafe diff <baseline-point> <target-point> [options]
   pointsafe scan <point-id> [options]
   pointsafe inspect <target-point> [--baseline <baseline-point>] [options]
+  pointsafe explain <report.json> [--format text|markdown|json] [--llm] [options]
 
 Options:
   --format <text|json|markdown|html|sarif>   Output format (default: text)
@@ -181,11 +189,17 @@ Options:
   --include-proc-mem                         Scan bounded live /proc/*/mem regions (heap, stack, anon)
   --network <name>                           Inspection network name (default: pointsafe-airgap)
   --keep                                     Keep temporary clone VM for manual inspection
+  --llm                                      (explain) Send redacted report JSON to configured LLM
+  --provider <auto|openai|anthropic>         (explain) LLM provider (default: auto)
+  --model <name>                             (explain) Override LLM model name
+  --base-url <url>                           (explain) Override HTTPS (or localhost HTTP) API base URL
   --help                                     Show help
 
 Environment:
-  VIRTAX_API       Virtax cluster control API URL
-  VIRTAX_API_KEY   Virtax API key`;
+  VIRTAX_API         Virtax cluster control API URL
+  VIRTAX_API_KEY     Virtax API key
+  OPENAI_API_KEY     Optional key for \`pointsafe explain --llm\`
+  ANTHROPIC_API_KEY  Optional key for \`pointsafe explain --llm\``;
 }
 
 export interface ParsedArgs {
@@ -200,6 +214,10 @@ export interface ParsedArgs {
   includeProcMem: boolean;
   network?: string;
   keep: boolean;
+  llm: boolean;
+  provider: ExplainProvider;
+  model?: string;
+  baseUrl?: string;
   help: boolean;
 }
 
@@ -229,6 +247,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let includeProcMem = false;
   let network: string | undefined;
   let keep = false;
+  let llm = false;
+  let provider: ExplainProvider = "auto";
+  let model: string | undefined;
+  let baseUrl: string | undefined;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -271,6 +293,24 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       i = taken.next;
     } else if (arg === "--keep") {
       keep = true;
+    } else if (arg === "--llm") {
+      llm = true;
+    } else if (arg === "--provider" || arg.startsWith("--provider=")) {
+      const taken = takeValue(argv, i, "--provider");
+      const p = taken.value;
+      if (!["auto", "openai", "anthropic"].includes(p)) {
+        throw new Error(`Invalid --provider "${sanitizeInline(p)}". Use auto, openai, or anthropic.`);
+      }
+      provider = p as ExplainProvider;
+      i = taken.next;
+    } else if (arg === "--model" || arg.startsWith("--model=")) {
+      const taken = takeValue(argv, i, "--model");
+      model = taken.value;
+      i = taken.next;
+    } else if (arg === "--base-url" || arg.startsWith("--base-url=")) {
+      const taken = takeValue(argv, i, "--base-url");
+      baseUrl = taken.value;
+      i = taken.next;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown flag "${sanitizeInline(arg)}". Run with --help for usage.`);
     } else if (!command) {
@@ -292,6 +332,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     includeProcMem,
     network,
     keep,
+    llm,
+    provider,
+    model,
+    baseUrl,
     help,
   };
 }
@@ -360,7 +404,14 @@ export function resolveInvocation(parsed: ParsedArgs): Invocation {
       ...(parsed.baseline ? { baselinePointId: parsed.baseline } : {}),
     };
   }
-  throw new Error(`Unknown command "${sanitizeInline(parsed.command ?? "")}". Expected diff, scan, or inspect.`);
+  if (parsed.command === "explain") {
+    const reportPath = parsed.positionals[0];
+    if (!reportPath || parsed.positionals.length !== 1) {
+      throw new Error("Usage: pointsafe explain <report.json> [--format text|markdown|json] [--llm]");
+    }
+    throw new Error("Use runExplainCommand for explain invocations.");
+  }
+  throw new Error(`Unknown command "${sanitizeInline(parsed.command ?? "")}". Expected diff, scan, inspect, or explain.`);
 }
 
 async function main(): Promise<void> {
@@ -368,6 +419,45 @@ async function main(): Promise<void> {
   if (parsed.help || !parsed.command) {
     console.log(usage());
     process.exit(parsed.help ? 0 : 2);
+    return;
+  }
+
+  if (parsed.command === "explain") {
+    const reportPath = parsed.positionals[0];
+    if (!reportPath || parsed.positionals.length !== 1) {
+      throw new Error("Usage: pointsafe explain <report.json> [--format text|markdown|json] [--llm]");
+    }
+    if (!["text", "markdown", "json"].includes(parsed.format)) {
+      throw new Error(`Unsupported explain --format "${sanitizeInline(parsed.format)}". Use text, markdown, or json.`);
+    }
+    const controller = new AbortController();
+    const onExplainSignal = () => {
+      process.exitCode = 130;
+      controller.abort(new Error("Interrupted."));
+    };
+    process.once("SIGINT", onExplainSignal);
+    process.once("SIGTERM", onExplainSignal);
+    try {
+      const report = loadReportFromFile(reportPath);
+      const explained = await explainReport(report, {
+        llm: parsed.llm,
+        provider: parsed.provider,
+        ...(parsed.model ? { model: parsed.model } : {}),
+        ...(parsed.baseUrl ? { baseUrl: parsed.baseUrl } : {}),
+        signal: controller.signal,
+      });
+      const rendered = formatExplain(explained, parsed.format as ExplainFormat);
+      if (parsed.out) {
+        mkdirSync(dirname(parsed.out), { recursive: true });
+        writeFileSync(parsed.out, rendered, "utf8");
+        console.log(`Wrote ${parsed.format} triage report to ${sanitizeInline(parsed.out)}`);
+      } else {
+        console.log(rendered);
+      }
+    } finally {
+      process.removeListener("SIGINT", onExplainSignal);
+      process.removeListener("SIGTERM", onExplainSignal);
+    }
     return;
   }
 
