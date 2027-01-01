@@ -2,7 +2,8 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { connect, type Client } from "virtax";
-import { askReportAgent } from "./agent/assistant.js";
+import { askReportAgent, type AgentProvider } from "./agent/assistant.js";
+import { VALID_BOXD_HARNESSES, type BoxdHarness } from "./agent/boxd.js";
 import {
   AgentStore,
   DEFAULT_AGENT_DB_PATH,
@@ -217,9 +218,12 @@ Options:
   --network <name>                           Inspection network name (default: pointsafe-airgap)
   --keep                                     Keep temporary clone VM for manual inspection
   --llm                                      (explain/agent) Send redacted report JSON to configured LLM
-  --provider <auto|openai|anthropic|ollama>  (explain/agent) LLM provider (default: auto; ollama is keyless localhost)
+  --provider <auto|openai|anthropic|ollama|boxd-codex>  (explain/agent) LLM provider (default: auto; ollama/boxd-codex need no API key)
   --model <name>                             (explain/agent) Override LLM model name
   --base-url <url>                           (explain/agent) Override HTTPS (or localhost HTTP) API base URL
+  --boxd-machine <name>                      (agent --provider boxd-codex) Boxd machine running authenticated agent
+  --boxd-session <id>                        (agent --provider boxd-codex) Optional open Boxd agent session ID
+  --boxd-harness <codex|claude-code|antigravity>  (agent --provider boxd-codex) Harness on Boxd machine (default: codex)
   --db <path>                                (agent/mcp) SQLite database path (default: .pointsafe/agent.db)
   --report <path|id>                         (agent) Report JSON file or stored report ID
   --session <id>                             (agent) Persistent conversation session ID
@@ -250,9 +254,12 @@ export interface ParsedArgs {
   network?: string;
   keep: boolean;
   llm: boolean;
-  provider: ExplainProvider;
+  provider: AgentProvider;
   model?: string;
   baseUrl?: string;
+  boxdMachine?: string;
+  boxdSession?: string;
+  boxdHarness?: BoxdHarness;
   root?: string;
   dbPath?: string;
   reportRef?: string;
@@ -291,9 +298,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let network: string | undefined;
   let keep = false;
   let llm = false;
-  let provider: ExplainProvider = "auto";
+  let provider: AgentProvider = "auto";
   let model: string | undefined;
   let baseUrl: string | undefined;
+  let boxdMachine: string | undefined;
+  let boxdSession: string | undefined;
+  let boxdHarness: BoxdHarness | undefined;
   let root: string | undefined;
   let dbPath: string | undefined;
   let reportRef: string | undefined;
@@ -353,10 +363,26 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     } else if (arg === "--provider" || arg.startsWith("--provider=")) {
       const taken = takeValue(argv, i, "--provider");
       const p = taken.value;
-      if (!["auto", "openai", "anthropic", "ollama"].includes(p)) {
-        throw new Error(`Invalid --provider "${sanitizeInline(p)}". Use auto, openai, anthropic, or ollama.`);
+      if (!["auto", "openai", "anthropic", "ollama", "boxd-codex"].includes(p)) {
+        throw new Error(`Invalid --provider "${sanitizeInline(p)}". Use auto, openai, anthropic, ollama, or boxd-codex.`);
       }
-      provider = p as ExplainProvider;
+      provider = p as AgentProvider;
+      i = taken.next;
+    } else if (arg === "--boxd-machine" || arg.startsWith("--boxd-machine=")) {
+      const taken = takeValue(argv, i, "--boxd-machine");
+      boxdMachine = taken.value;
+      i = taken.next;
+    } else if (arg === "--boxd-session" || arg.startsWith("--boxd-session=")) {
+      const taken = takeValue(argv, i, "--boxd-session");
+      boxdSession = taken.value;
+      i = taken.next;
+    } else if (arg === "--boxd-harness" || arg.startsWith("--boxd-harness=")) {
+      const taken = takeValue(argv, i, "--boxd-harness");
+      const h = taken.value;
+      if (!VALID_BOXD_HARNESSES.has(h as BoxdHarness)) {
+        throw new Error(`Invalid --boxd-harness "${sanitizeInline(h)}". Use codex, claude-code, or antigravity.`);
+      }
+      boxdHarness = h as BoxdHarness;
       i = taken.next;
     } else if (arg === "--model" || arg.startsWith("--model=")) {
       const taken = takeValue(argv, i, "--model");
@@ -415,6 +441,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     provider,
     model,
     baseUrl,
+    boxdMachine,
+    boxdSession,
+    boxdHarness,
     root,
     dbPath,
     reportRef,
@@ -600,6 +629,9 @@ async function main(): Promise<void> {
           provider: parsed.provider,
           ...(parsed.model ? { model: parsed.model } : {}),
           ...(parsed.baseUrl ? { baseUrl: parsed.baseUrl } : {}),
+          ...(parsed.boxdMachine ? { boxdMachine: parsed.boxdMachine } : {}),
+          ...(parsed.boxdSession ? { boxdSession: parsed.boxdSession } : {}),
+          ...(parsed.boxdHarness ? { boxdHarness: parsed.boxdHarness } : {}),
         });
         console.log(parsed.format === "json" ? JSON.stringify(ans, null, 2) : `${ans.answer}\n\n[session=${ans.sessionId} mode=${ans.mode} intent=${ans.intent} turns=${ans.turnCount}]`);
         return;
@@ -625,11 +657,14 @@ async function main(): Promise<void> {
     };
     process.once("SIGINT", onExplainSignal);
     process.once("SIGTERM", onExplainSignal);
+    if (parsed.provider === "boxd-codex") {
+      throw new Error("Use `pointsafe agent ask --llm --provider boxd-codex --boxd-machine <name>` for Boxd agent triage.");
+    }
     try {
       const report = loadReportFromFile(reportPath);
       const explained = await explainReport(report, {
         llm: parsed.llm,
-        provider: parsed.provider,
+        provider: parsed.provider as ExplainProvider,
         ...(parsed.model ? { model: parsed.model } : {}),
         ...(parsed.baseUrl ? { baseUrl: parsed.baseUrl } : {}),
         signal: controller.signal,
@@ -688,7 +723,7 @@ async function main(): Promise<void> {
     if (parsed.out) {
       mkdirSync(dirname(parsed.out), { recursive: true });
       writeFileSync(parsed.out, rendered, "utf8");
-      console.log(`Wrote ${parsed.format} report to ${parsed.out}`);
+      console.log(`Wrote ${parsed.format} report to ${sanitizeInline(parsed.out)}`);
     } else {
       console.log(rendered);
     }

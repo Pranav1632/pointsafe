@@ -411,4 +411,27 @@ describe("Contextual persistent report agent", () => {
     assert.equal(follow.intent, "finding");
     store.close();
   });
+
+  it("never reports live /proc fingerprints as resolved when comparing live scan against --offline-disk scan", async () => {
+    const store = new AgentStore(":memory:");
+    const live = sampleReport({ targetPointId: "pnt_same" });
+    const offline = sampleReport({ targetPointId: "pnt_same", includeMem: false });
+    const offlineWithWarn = {
+      ...offline,
+      warnings: ["Offline-disk mode inspected the copied Point disk from a separate trusted inspector VM; live /proc, environ, cmdline, ports, and /proc/PID/mem were not collected."],
+    };
+    const rLive = store.ingestReport(live);
+    const rOffline = store.ingestReport(offlineWithWarn);
+    assert.equal(store.getReport("pnt_same")?.summary.id, rOffline.summary.id, "rowid DESC breaks same-ms tie deterministically");
+
+    const cmp = store.compareWithPreviousReport(rOffline.summary.id);
+    assert.ok(cmp);
+    assert.equal(cmp.previousReportId, rLive.summary.id);
+    assert.deepEqual(cmp.notInspectedLiveFingerprints, ["84f7c695c4db4f86"]);
+    assert.deepEqual(cmp.resolvedFingerprints, [], "RAM-only secret must NOT be labeled resolved by an offline-disk scan");
+
+    const hist = await askReportAgent(store, { reportId: rOffline.summary.id, question: "compare with previous scan" });
+    assert.match(hist.answer, /NOT confirmed resolved.*84f7c695c4db4f86/);
+    store.close();
+  });
 });

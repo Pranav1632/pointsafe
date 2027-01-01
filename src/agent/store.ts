@@ -72,6 +72,8 @@ export interface ReportComparison {
   readonly newFingerprints: readonly string[];
   readonly recurringFingerprints: readonly string[];
   readonly resolvedFingerprints: readonly string[];
+  /** Live `/proc` fingerprints present in a prior live scan that were skipped by an `--offline-disk` scan (not proven resolved). */
+  readonly notInspectedLiveFingerprints: readonly string[];
 }
 
 const SCHEMA_VERSION = 1;
@@ -320,9 +322,9 @@ export class AgentStore {
   }
 
   getReport(reportId: string): { summary: StoredReportSummary; report: PointSafeReport } | undefined {
-    const row = this.db.prepare("SELECT * FROM reports WHERE id = ? OR target_point_id = ? ORDER BY imported_at DESC LIMIT 1").get(reportId, reportId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare("SELECT * FROM reports WHERE id = ? OR target_point_id = ? ORDER BY imported_at DESC, rowid DESC LIMIT 1")
+      .get(reportId, reportId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     return {
       summary: this.rowToReportSummary(row),
@@ -447,17 +449,33 @@ export class AgentStore {
     const idx = reports.findIndex((r) => r.id === currentReportId);
     if (idx < 0 || idx + 1 >= reports.length) return undefined;
     const prev = reports[idx + 1]!;
-    const curFps = new Set(this.getReportFindings(currentReportId).map((f) => f.fingerprint).filter(Boolean));
-    const prevFps = new Set(this.getReportFindings(prev.id).map((f) => f.fingerprint).filter(Boolean));
+    const curReport = this.getReport(currentReportId)?.report;
+    const curIsOffline = Boolean(curReport?.warnings.some((w) => /offline-disk mode/i.test(w)));
+    const curFindings = this.getReportFindings(currentReportId);
+    const prevFindings = this.getReportFindings(prev.id);
+    const curFps = new Set(curFindings.map((f) => f.fingerprint).filter(Boolean));
+    const prevFps = new Set(prevFindings.map((f) => f.fingerprint).filter(Boolean));
+    const liveOnlyPrevFps = new Set<string>();
+    if (curIsOffline) {
+      for (const f of prevFindings) {
+        if (!f.fingerprint || curFps.has(f.fingerprint)) continue;
+        const isLive = f.source === "proc-mem" || f.source === "proc-environ" || f.source === "proc-cmdline";
+        if (isLive) liveOnlyPrevFps.add(f.fingerprint);
+      }
+    }
     const newFingerprints = [...curFps].filter((fp) => !prevFps.has(fp)).sort();
     const recurringFingerprints = [...curFps].filter((fp) => prevFps.has(fp)).sort();
-    const resolvedFingerprints = [...prevFps].filter((fp) => !curFps.has(fp)).sort();
+    const notInspectedLiveFingerprints = [...liveOnlyPrevFps].sort();
+    const resolvedFingerprints = [...prevFps]
+      .filter((fp) => !curFps.has(fp) && !liveOnlyPrevFps.has(fp))
+      .sort();
     return {
       currentReportId,
       previousReportId: prev.id,
       newFingerprints,
       recurringFingerprints,
       resolvedFingerprints,
+      notInspectedLiveFingerprints,
     };
   }
 

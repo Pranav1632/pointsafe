@@ -133,7 +133,7 @@ export function buildReport(input: {
     policyFailures: policy.failures.map(sanitizeInline),
     timings: input.timings.map(sanitizeTiming),
     totalWallMs: input.totalWallMs,
-    warnings: input.warnings.map(sanitizeInline),
+    warnings: [...new Set(input.warnings.map(sanitizeInline))],
     ...(input.scan ? { scan: input.scan } : {}),
     ...(input.diff ? { diff: input.diff } : {}),
   };

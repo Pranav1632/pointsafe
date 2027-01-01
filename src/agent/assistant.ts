@@ -6,6 +6,7 @@ import {
 } from "../explain/engine.js";
 import type { PointSafeReport } from "../report/model.js";
 import { sanitizeBlock, sanitizeInline } from "../scan/redact.js";
+import { runBoxdAgent, type BoxdHarness, type BoxdSpawnFn } from "./boxd.js";
 import {
   VALID_TRIAGE_STATUSES,
   type AgentCitation,
@@ -15,15 +16,21 @@ import {
   type StoredFindingRow,
 } from "./store.js";
 
+export type AgentProvider = ExplainProvider | "boxd-codex";
+
 export interface AgentAskOptions {
   readonly question: string;
   readonly sessionId?: string;
   readonly report?: PointSafeReport;
   readonly reportId?: string;
   readonly llm?: boolean;
-  readonly provider?: ExplainProvider | "ollama";
+  readonly provider?: AgentProvider;
   readonly model?: string;
   readonly baseUrl?: string;
+  readonly boxdMachine?: string;
+  readonly boxdSession?: string;
+  readonly boxdHarness?: BoxdHarness;
+  readonly boxdSpawnImpl?: BoxdSpawnFn;
   readonly timeoutMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchImpl?: typeof fetch;
@@ -45,8 +52,9 @@ export interface AgentAnswer {
     | "follow-up"
     | "general";
   readonly mode: "offline" | "llm";
-  readonly provider?: "openai" | "anthropic" | "ollama";
+  readonly provider?: "openai" | "anthropic" | "ollama" | "boxd-codex";
   readonly model?: string;
+  readonly boxdSessionId?: string;
   readonly answer: string;
   readonly citations: readonly AgentCitation[];
   readonly turnCount: number;
@@ -205,6 +213,11 @@ function answerOffline(
       `- **Recurring fingerprints:** ${comparison.recurringFingerprints.length}`,
       `- **Resolved fingerprints:** ${comparison.resolvedFingerprints.length}${comparison.resolvedFingerprints.length ? ` (${comparison.resolvedFingerprints.slice(0, 8).join(", ")})` : ""}`,
     ];
+    if (comparison.notInspectedLiveFingerprints.length > 0) {
+      lines.push(
+        `- **Not inspected in \`--offline-disk\` mode (NOT confirmed resolved):** ${comparison.notInspectedLiveFingerprints.length} (${comparison.notInspectedLiveFingerprints.slice(0, 8).join(", ")})`,
+      );
+    }
     return {
       intent: "history",
       answer: lines.join("\n"),
@@ -338,13 +351,25 @@ function answerOffline(
     `- **Air-gap & cleanup:** egressBlocked=${explain.airGapStatus.allEgressBlocked}, allClean=${explain.cleanupStatus.allClean}`,
   ];
   if (comparison) {
+    const skippedSuffix =
+      comparison.notInspectedLiveFingerprints.length > 0
+        ? `, ${comparison.notInspectedLiveFingerprints.length} live-only not inspected (--offline-disk)`
+        : "";
     lines.push(
-      `- **Persistent DB delta vs \`${comparison.previousReportId}\`:** +${comparison.newFingerprints.length} new, ${comparison.recurringFingerprints.length} recurring, ${comparison.resolvedFingerprints.length} resolved`,
+      `- **Persistent DB delta vs \`${comparison.previousReportId}\`:** +${comparison.newFingerprints.length} new, ${comparison.recurringFingerprints.length} recurring, ${comparison.resolvedFingerprints.length} resolved${skippedSuffix}`,
     );
   }
   const top = findings.slice(0, 5);
   if (top.length > 0) {
     lines.push("", "**Top findings:**", ...top.map(formatFindingLine));
+    const remainingHigh = findings
+      .slice(5)
+      .filter((f) => f.severity === "critical" || f.severity === "high" || f.source === "proc-mem");
+    if (remainingHigh.length > 0) {
+      lines.push(
+        `- _Additional critical/high/RAM findings not expanded above:_ ${remainingHigh.slice(0, 12).map((f) => `${f.id} (${f.source})`).join(", ")}`,
+      );
+    }
   }
   lines.push(
     "",
@@ -366,7 +391,7 @@ async function callAgentLlm(
   history: readonly AgentMessage[],
   offlineDraft: string,
   options: AgentAskOptions,
-): Promise<{ provider: "openai" | "anthropic" | "ollama"; model: string; text: string }> {
+): Promise<{ provider: "openai" | "anthropic" | "ollama" | "boxd-codex"; model: string; boxdSessionId?: string; text: string }> {
   const env = options.env ?? process.env;
   const fetchFn = options.fetchImpl ?? fetch;
   const requested = options.provider ?? "auto";
@@ -374,6 +399,37 @@ async function callAgentLlm(
     .slice(-6)
     .map((m) => `${m.role.toUpperCase()}: ${sanitizeBlock(m.content).slice(0, 600)}`)
     .join("\n");
+
+  if (requested === "boxd-codex") {
+    const machine = options.boxdMachine?.trim() || env["BOXD_MACHINE"]?.trim() || "";
+    if (!machine) {
+      throw new Error("Agent LLM mode (--provider boxd-codex) requires --boxd-machine <name> or BOXD_MACHINE.");
+    }
+    const session = options.boxdSession?.trim() || env["BOXD_SESSION"]?.trim() || undefined;
+    const prompt = [
+      recentTurns ? `Recent conversation:\n${recentTurns}\n` : "",
+      `Target: ${sanitizeInline(report.targetPointId)} (risk=${report.riskLevel}, policyPassed=${report.policyPassed})\n`,
+      `Deterministic draft:\n${offlineDraft}\n`,
+      `User question: ${sanitizeInline(question)}`,
+    ].join("\n");
+    const boxdOut = await runBoxdAgent({
+      machine,
+      harness: options.boxdHarness ?? "codex",
+      ...(session ? { session } : {}),
+      ...(options.model ? { model: options.model } : {}),
+      prompt,
+      timeoutMs: options.timeoutMs ?? 90_000,
+      maxSteps: 1,
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.boxdSpawnImpl ? { spawnImpl: options.boxdSpawnImpl } : {}),
+    });
+    return {
+      provider: "boxd-codex",
+      model: boxdOut.model,
+      ...(boxdOut.sessionId ? { boxdSessionId: boxdOut.sessionId } : {}),
+      text: boxdOut.text,
+    };
+  }
 
   let provider: "openai" | "anthropic" | "ollama";
   let apiKey = "";
@@ -534,6 +590,7 @@ export async function askReportAgent(store: AgentStore, options: AgentAskOptions
   let mode: "offline" | "llm" = "offline";
   let provider: AgentAnswer["provider"];
   let model: string | undefined;
+  let boxdSessionId: string | undefined;
   let finalAnswer = offline.answer;
 
   if (options.llm && report && offline.intent !== "triage-update") {
@@ -541,6 +598,7 @@ export async function askReportAgent(store: AgentStore, options: AgentAskOptions
     mode = "llm";
     provider = llmOut.provider;
     model = llmOut.model;
+    boxdSessionId = llmOut.boxdSessionId;
     finalAnswer = llmOut.text;
   }
 
@@ -560,6 +618,7 @@ export async function askReportAgent(store: AgentStore, options: AgentAskOptions
     mode,
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
+    ...(boxdSessionId ? { boxdSessionId } : {}),
     answer: finalAnswer,
     citations: offline.citations,
     turnCount,

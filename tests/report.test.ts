@@ -320,4 +320,15 @@ describe("report renderers", () => {
     assert.ok(built.timings[0]!.cleanup.error?.includes("****"));
     assert.ok(built.warnings[0]!.includes("****"));
   });
+
+  it("deduplicates identical warnings emitted across baseline and target clones", () => {
+    const built = buildReport({
+      mode: "inspect",
+      targetPointId: "pnt_t",
+      timings: [],
+      totalWallMs: 1,
+      warnings: ["Offline-disk mode warning", "Offline-disk mode warning", "Second warning"],
+    });
+    assert.deepEqual(built.warnings, ["Offline-disk mode warning", "Second warning"]);
+  });
 });

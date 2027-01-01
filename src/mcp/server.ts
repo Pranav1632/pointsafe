@@ -2,7 +2,8 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { connect, type Client } from "virtax";
-import { askReportAgent } from "../agent/assistant.js";
+import { askReportAgent, type AgentProvider } from "../agent/assistant.js";
+import { VALID_BOXD_HARNESSES, type BoxdHarness } from "../agent/boxd.js";
 import {
   AgentStore,
   DEFAULT_AGENT_DB_PATH,
@@ -27,6 +28,7 @@ const VALID_SEVERITIES = new Set<Severity>(["low", "medium", "high", "critical"]
 const VALID_SOURCES = new Set<SecurityFinding["source"]>(["file", "proc-environ", "proc-cmdline", "proc-mem", "artifact"]);
 const VALID_OUTPUT_FORMATS = new Set<OutputFormat>(["text", "json", "markdown", "html", "sarif"]);
 const VALID_PROVIDERS = new Set<ExplainProvider>(["auto", "openai", "anthropic", "ollama"]);
+const VALID_AGENT_PROVIDERS = new Set<AgentProvider>(["auto", "openai", "anthropic", "ollama", "boxd-codex"]);
 
 export interface JsonRpcRequest {
   readonly jsonrpc: "2.0";
@@ -207,9 +209,20 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         report_id: { type: "string", description: "Optional already-ingested report ID or target point ID." },
         session_id: { type: "string", description: "Optional persistent conversation session ID." },
         llm: { type: "boolean", description: "Opt in to sending redacted context to an LLM (default: false)." },
-        provider: { type: "string", enum: ["auto", "openai", "anthropic", "ollama"], description: "LLM provider (default: auto)." },
+        provider: {
+          type: "string",
+          enum: ["auto", "openai", "anthropic", "ollama", "boxd-codex"],
+          description: "LLM provider (default: auto; ollama/boxd-codex require no API key).",
+        },
         model: { type: "string", description: "Optional model override when llm=true." },
         base_url: { type: "string", description: "Optional HTTPS (or localhost HTTP) API base URL." },
+        boxd_machine: { type: "string", description: "Optional Boxd machine name/ID when provider=boxd-codex." },
+        boxd_session: { type: "string", description: "Optional open Boxd agent session ID when provider=boxd-codex." },
+        boxd_harness: {
+          type: "string",
+          enum: ["codex", "claude-code", "antigravity"],
+          description: "Optional Boxd agent harness when provider=boxd-codex (default: codex).",
+        },
         response_format: { type: "string", enum: ["markdown", "json"], description: "Output format (default: markdown)." },
       },
     },
@@ -604,7 +617,20 @@ async function handleToolCall(
     }
 
     if (name === "pointsafe_agent_ask") {
-      rejectUnknownKeys(args, ["question", "report_path", "report_id", "session_id", "llm", "provider", "model", "base_url", "response_format"]);
+      rejectUnknownKeys(args, [
+        "question",
+        "report_path",
+        "report_id",
+        "session_id",
+        "llm",
+        "provider",
+        "model",
+        "base_url",
+        "boxd_machine",
+        "boxd_session",
+        "boxd_harness",
+        "response_format",
+      ]);
       const question = requiredString(args, "question");
       const reportPath = optionalString(args, "report_path");
       const reportId = optionalString(args, "report_id");
@@ -614,11 +640,17 @@ async function handleToolCall(
         return toolError("LLM mode is disabled on this MCP server (--disable-llm). Re-run with llm=false for offline agent answers.");
       }
       const providerRaw = optionalString(args, "provider") ?? "auto";
-      if (!VALID_PROVIDERS.has(providerRaw as ExplainProvider)) {
-        return toolError('Parameter "provider" must be auto, openai, anthropic, or ollama.');
+      if (!VALID_AGENT_PROVIDERS.has(providerRaw as AgentProvider)) {
+        return toolError('Parameter "provider" must be auto, openai, anthropic, ollama, or boxd-codex.');
       }
       const model = optionalString(args, "model");
       const baseUrl = optionalString(args, "base_url");
+      const boxdMachine = optionalString(args, "boxd_machine");
+      const boxdSession = optionalString(args, "boxd_session");
+      const boxdHarnessRaw = optionalString(args, "boxd_harness");
+      if (boxdHarnessRaw && !VALID_BOXD_HARNESSES.has(boxdHarnessRaw as BoxdHarness)) {
+        return toolError('Parameter "boxd_harness" must be codex, claude-code, or antigravity.');
+      }
       const fmt = optionalResponseFormat(args);
       const dbPath =
         options.agentDbPath ?? (options.allowedRoot ? join(resolve(options.allowedRoot), ".pointsafe", "agent.db") : DEFAULT_AGENT_DB_PATH);
@@ -631,9 +663,12 @@ async function handleToolCall(
           ...(reportId ? { reportId } : {}),
           ...(sessionId ? { sessionId } : {}),
           llm,
-          provider: providerRaw as ExplainProvider,
+          provider: providerRaw as AgentProvider,
           ...(model ? { model } : {}),
           ...(baseUrl ? { baseUrl } : {}),
+          ...(boxdMachine ? { boxdMachine } : {}),
+          ...(boxdSession ? { boxdSession } : {}),
+          ...(boxdHarnessRaw ? { boxdHarness: boxdHarnessRaw as BoxdHarness } : {}),
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
           ...(options.env ? { env: options.env } : {}),
         });

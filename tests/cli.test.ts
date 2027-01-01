@@ -176,6 +176,26 @@ describe("PointSafe CLI argument parsing and target resolution", () => {
     assert.equal(agentArgs.model, "llama3.2");
     assert.equal(agentArgs.format, "json");
 
+    const boxdArgs = parseArgs([
+      "agent",
+      "ask",
+      "explain",
+      "PSF-001",
+      "--llm",
+      "--provider=boxd-codex",
+      "--boxd-machine=weak-frost",
+      "--boxd-session=3d9e3e9f51a744debb4eb10662d69827",
+      "--boxd-harness=codex",
+    ]);
+    assert.equal(boxdArgs.provider, "boxd-codex");
+    assert.equal(boxdArgs.boxdMachine, "weak-frost");
+    assert.equal(boxdArgs.boxdSession, "3d9e3e9f51a744debb4eb10662d69827");
+    assert.equal(boxdArgs.boxdHarness, "codex");
+    assert.throws(
+      () => parseArgs(["agent", "ask", "hi", "--boxd-harness=bash"]),
+      /Invalid --boxd-harness/,
+    );
+
     const offlineArgs = parseArgs([
       "inspect",
       "pnt_target",
