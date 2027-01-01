@@ -6,9 +6,11 @@
 
 **Air-gapped security & live runtime state-inspection tool for [Virtax](https://virtax.dev) VM snapshots (Points).**
 
-[Live Viewer](https://weak-frost.boxd.sh) &middot; [Live KVM Proof (`53154405826`)](https://github.com/Pranav1632/pointsafe/actions/runs/53154405826) &middot; [Architecture](ARCHITECTURE.md) &middot; [Trust Model](#trust-model-and-limitations)
+[Live Viewer](https://weak-frost.boxd.sh) &middot; [Live KVM Triple Proof (`53159173782`)](https://github.com/Pranav1632/pointsafe/actions/runs/53159173782) &middot; [Architecture](ARCHITECTURE.md) &middot; [Trust Model](#trust-model-and-limitations)
 
-PointSafe works on **stock Virtax** (no fork required). It boots Virtax OCI Points inside isolated, ephemeral clones — each clone on its own private Virtax network with control-plane-verified `egress: false` — collects **disk + live runtime state** (`/proc/*/environ`, `/proc/*/cmdline`, optional bounded `/proc/*/mem`, sockets, processes, packages, configs, SUID/cron), diffs against an approved baseline (**PointDiff**), and scans for exposed secrets and sensitive artifacts (**PointScan**).
+PointSafe works on **stock Virtax** (no fork required) with **two complementary air-gapped modes**:
+1. **Live-clone mode (default):** boots ephemeral clones on separate private Virtax networks (`egress: false` verified from control-plane state) to catch **disk + live `/proc/*/environ` + `/proc/*/cmdline` + optional `/proc/*/mem` heap/RAM secrets** and runtime drift.
+2. **Trusted `--offline-disk` inspector mode:** never boots the untrusted Point — copies its disk, attaches it read-only (`ro,nosuid,nodev,noexec`) to a **separate clean Alpine inspector VM**, and inspects disk secrets/drift **without executing a single binary from the untrusted image**.
 
 > **Scope:** PointSafe performs a **Point inspection and secret-exposure assessment**. A passing scan does **not** guarantee a VM is completely secure.
 
@@ -42,22 +44,19 @@ PointSafe works on **stock Virtax** (no fork required). It boots Virtax OCI Poin
 
 ---
 
-## Live KVM proof
+## Live KVM triple proof
 
-[`Virtax Live KVM Proof`](https://github.com/Pranav1632/pointsafe/actions/workflows/virtax-live.yml) installs a real single-node Virtax cluster on a GitHub Actions `ubuntu-26.04` KVM runner, captures clean and mutated Alpine 3.21 Points, runs PointSafe with `--include-proc-mem`, checks every report format for raw canary secrets, and verifies zero leftover VMs/disks.
+[`Virtax Live KVM Proof`](https://github.com/Pranav1632/pointsafe/actions/workflows/virtax-live.yml) installs a real single-node Virtax cluster on a GitHub Actions `ubuntu-26.04` KVM runner and runs **three live proofs** against clean and mutated Alpine 3.21 Points with `0` raw canary leaks across 8 canaries and 5 report formats.
 
-Latest green receipt — run [`53154405826`](https://github.com/Pranav1632/pointsafe/actions/runs/53154405826) (`06d4bfd`, CI [`53154405819`](https://github.com/Pranav1632/pointsafe/actions/runs/53154405819) green):
+Latest green receipt — run [`53159173782`](https://github.com/Pranav1632/pointsafe/actions/runs/53159173782) (`f05d1f4`, **`1m53s`**, **`61 / 61` tests** incl. `1,000` deterministic fuzz cases):
 
-| Metric | Measured result |
+| Proof | Measured live KVM result |
 | --- | --- |
-| Total inspection wall | **`3359 ms`** (`167 ms` baseline boot / `175 ms` target boot) |
-| Air gap & isolation | Separate per-clone networks, control-plane `egress: false`, `dnsBlocked=true` |
-| PointScan findings | **`9`** (`3` critical, `4` high, `2` medium, `0` low) |
-| Live env + RAM secrets | `RUNTIME_API_KEY` in `proc/*/environ`; heap-only `RAM_ONLY_API_KEY` in `proc:pid=12(awk)/mem:anon` (`proc-mem`) |
-| PointDiff drift | **`16`** changes (+4 files, ~1 file, +3 procs, new `tcp6 :::9099`, SUID binary, cron file, +5 env keys) |
-| Raw canary leaks | **`0`** across all artifacts (`text`, `json`, `markdown`, `html`, `sarif`) |
-| Leftover resources | `machines 0 -> 0`, `disks 2 -> 2` (`No machines.`, `No disks.`) |
-| Automated tests | **`57 / 57`** passing across `11` suites (Windows + Linux + `weak-frost` 15-min selftest) |
+| **Proof A — Live-clone inspect** (`--include-proc-mem`) | **`3306 ms`** wall (`158 ms` / `151 ms` boot), **`13` findings** (`5` crit, `4` high, `4` med — incl. `id_rsa_v2`, `spring.datasource.password`, `acme_live_...`, `proc-environ`, and RAM-only `awk` `proc-mem`), **`19` drift changes** (incl. `/etc/ps-mode.conf` `644 → 666`, `tcp6 :::9099`, SUID, cron), `0` leaks |
+| **Proof B — Cross-clone packet isolation** | **`PASS`**: `target (10.64.0.3) -> baseline (10.64.0.2:18081)` **blocked** at real KVM packet layer (`exit=1`) while loopback self-check inside `baseline` passed |
+| **Proof C — Trusted `--offline-disk` inspector VM** | **`3482 ms`** wall (`834 ms` / `865 ms` boot), **`10` disk findings** (`5` crit, `1` high, `4` med), **`0` live `/proc` hits** (untrusted Point never booted), **`11` drift changes — incl. `/etc/hosts` `644 → 666`** *(hidden by guest boot in Proof A!)*, `disksRemoved=2 disksLeft=0`, `0` leaks |
+| **Cluster hygiene (all 3 proofs)** | `machines 0 -> 0`, `disks 2 -> 2`, `airgapNets 0 -> 0` — `No machines.`, `No disks.`, `No networks.` |
+| **1,000-case property & fuzz suite** | `600` redaction cases (caught & fixed a real single-quote DB URI leak in `3fb08d2`!) + `400` hostile parser cases (`0` leaks, `0` crashes) |
 
 ---
 
@@ -120,7 +119,7 @@ pointsafe explain <report.json> [--format text|markdown|json] [--llm] [options]
 pointsafe mcp [--root <dir>] [--disable-llm]
 ```
 
-Key flags: `--format text|json|markdown|html|sarif`, `--out <path>`, `--fail-on low|medium|high|critical`, `--fail-on-new-port`, `--fail-on-new-suid`, `--include-proc-mem`, `--network <prefix>`, `--keep`, `--llm` (optional, redacted input only), `--root <dir>` / `--disable-llm` (for `mcp`).
+Key flags: `--format text|json|markdown|html|sarif`, `--out <path>`, `--fail-on low|medium|high|critical`, `--fail-on-new-port`, `--fail-on-new-suid`, `--include-proc-mem`, `--offline-disk`, `--inspector-image <ref>`, `--network <prefix>`, `--keep`, `--llm` (optional, redacted input only), `--root <dir>` / `--disable-llm` (for `mcp`).
 
 **Exit codes:** `0` pass, `1` policy failure or error, `2` missing command, `130` interrupted (after cleanup).
 
@@ -143,8 +142,10 @@ Key flags: `--format text|json|markdown|html|sarif`, `--out <path>`, `--fail-on 
 
 Read these honestly before relying on a passing scan:
 
-- **In-guest collector trust (biggest limitation):** The collector runs *inside* the cloned VM using that guest's `sh`, `find`, `awk`, and `/proc`. A compromised or backdoored image could intercept those commands, hide files, or forge a clean report. Inspecting copied disks offline from a separate trusted inspector VM is the right long-term design (planned post-hackathon).
-- **Air-gap isolation and probe limits:** Baseline and target clones never share a network — each gets its own private Virtax network, and PointSafe reads back `egress === false` from the control-plane `OciMachine` record rather than hardcoding `true`. However, the in-guest DNS/outbound probe is **best-effort telemetry only**: any failed lookup or HTTP request records `blocked`, and a compromised guest could fake it.
+- **Two complementary trust models:**
+  - **Live-clone mode (default):** runs the collector *inside* the cloned VM using that guest's `sh`, `find`, `awk`, and `/proc`, so a compromised image could tamper with results. It sees live `/proc/*/environ`, `/proc/*/cmdline`, and `/proc/*/mem` heap/RAM secrets, plus any dirty page-cache writes not yet flushed to disk.
+  - **Trusted `--offline-disk` inspector mode:** eliminates untrusted guest code execution by mounting the copied Point disk (`ro,nosuid,nodev,noexec`, symlink-safe) inside a separate clean Alpine inspector VM via `env -i`. Limitation: reads only committed on-disk ext4 state (`sync` before capture for live VMs!) and skips live `/proc` memory because the untrusted Point is never booted.
+- **Air-gap isolation and probe limits:** Baseline and target clones never share a network — each gets its own private Virtax network, PointSafe reads back `egress === false` from `OciMachine.devices`, and live KVM Proof B confirmed `target` cannot connect to `baseline:18081`. The in-guest DNS/outbound probe remains best-effort telemetry.
 - **Source Points are immutable:** PointSafe only calls `disk.copy` and `machine.create(from: point)`; source Points and their frozen disks are never modified.
 - **Bounded collection:** Priority ordering scans `.env*`, SSH keys, `.aws`, `.kube`, `.docker`, `/app`, `/opt`, `/root`, and `/home` before generic `/etc` or `/usr/local` files, but reads are still capped (`2500` files, `128 KiB`/file, `4 MiB` total; `256 KiB`/region and `8 MiB` total for `--include-proc-mem`). Files with a NUL byte in the first 512 bytes are skipped as binary. Paths containing literal newlines are split by `find -print`.
 - **OCI Points only & best-effort cleanup:** Non-OCI Points are rejected. Cleanup handles `disks-not-said`, partial `Disk.Remove` failures, `calledOff`/`overtaken`, aborts, and label-based sweeps; if the control plane fails, leftover IDs are reported in `cleanup.*`.

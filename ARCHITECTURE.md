@@ -260,12 +260,31 @@ flowchart LR
 
 ---
 
-## 9. Trust Boundaries & Key Limitations
+## 9. Trusted `--offline-disk` Inspector Flow (`--offline-disk`)
+
+When `--offline-disk` is passed, **zero binaries from the untrusted Point ever run**:
+
+```mermaid
+flowchart LR
+  SRC["Frozen Source Point (never mutated, never booted)"] --> COPY["disk.copy(boot) -> copied target disk"]
+  IMG["Clean Trusted OCI Image (alpine:3.21)"] --> INSP["Trusted Inspector VM (own isolated net, egress: false)"]
+  COPY --> MNT["Secondary Block Device (/mnt/pointsafe-target, remount ro,nosuid,nodev,noexec)"]
+  MNT --> INSP
+  INSP --> ENV["env -i clean sh collector (no symlinks followed, strip mount prefix)"]
+  ENV --> SCAN["Host PointScan + PointDiff (disk only, 0 /proc hits)"]
+  INSP --> CLEAN["stop + machine.remove() + remove both disks + remove net"]
+```
+
+Live-clone mode and `--offline-disk` are complementary: `--offline-disk` removes guest-tool tampering and catches pre-boot modes (e.g., `/etc/hosts` `644 -> 666`), while live-clone mode captures RAM-only secrets and unflushed page-cache writes (when `sync` was not run before capture).
+
+---
+
+## 10. Trust Boundaries & Key Limitations
 
 | Boundary | Enforcement | Limitation |
 | --- | --- | --- |
 | **Source Point** | Read-only via `disk.copy` + `machine.create(from: point)` | OCI Points with a `boot` disk only |
-| **Clone-to-clone isolation** | Separate private Virtax network per clone (`<prefix>-<role>-<runId>`) | Requires Virtax network isolation |
+| **Clone-to-clone isolation** | Separate private Virtax network per clone (`<prefix>-<role>-<runId>`) | Proven live in KVM Proof B (`10.64.0.3 -> 10.64.0.2:18081` blocked) |
 | **Air gap** | Reads back `egress === false` from `OciMachine.devices` | In-guest DNS/HTTP probe is best-effort telemetry, not cryptographic proof |
-| **Collector execution** | Encoded `PS|` records, NUL-binary skip, bounded reads | Runs **inside** the untrusted clone; a compromised image could spoof results (trusted offline inspector VM is post-hackathon work) |
-| **Redaction & reports** | Masked previews, SHA-256 fingerprints, zero-CDN HTML, strict CSP | Not a CVE scanner, malware detector, or guarantee of full security |
+| **Collector execution** | Live mode (disk + `/proc` + RAM) OR `--offline-disk` trusted VM (`ro,nosuid,nodev,noexec`, `env -i`) | Live mode runs inside untrusted clone; `--offline-disk` reads committed on-disk state only (no live `/proc`) |
+| **Redaction & reports** | Masked previews, SHA-256 fingerprints, zero-CDN HTML, strict CSP, `1,000`-case fuzz suite | Not a CVE scanner, malware detector, or guarantee of full security |
