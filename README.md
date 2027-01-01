@@ -6,7 +6,7 @@
 
 **Air-gapped security, live runtime memory inspection, state-drift detection, and persistent SQLite triage for [Virtax](https://virtax.dev) VM snapshots (Points).**
 
-[Live Viewer](https://weak-frost.boxd.sh) · [Live KVM Triple Proof (`53159173782`)](https://github.com/Pranav1632/pointsafe/actions/runs/53159173782) · [Architecture](ARCHITECTURE.md) · [Persistent Agent](#persistent-sqlite-report-agent) · [MCP Server](#mcp-server-8-tools) · [Trust Model](#trust-model-and-limitations)
+[Live Viewer](https://weak-frost.boxd.sh) · [Live KVM Triple Proof (`53161919379`)](https://github.com/Pranav1632/pointsafe/actions/runs/53161919379) · [Real Results Dossier](docs/RESULTS.md) · [Architecture](ARCHITECTURE.md) · [Persistent Agent](#persistent-sqlite-report-agent) · [MCP Server](#mcp-server-8-tools) · [Trust Model](#trust-model-and-limitations)
 
 ---
 
@@ -18,7 +18,7 @@
 4. [Real-World Problem & Solution Walkthrough](#real-world-problem--solution-walkthrough)
 5. [Architecture & Flowcharts](#architecture--flowcharts)
 6. [Measured Benchmarks & Charts](#measured-benchmarks--charts)
-7. [Live Virtax KVM Triple Proof (`53159173782`)](#live-virtax-kvm-triple-proof-53159173782)
+7. [Live Virtax KVM Triple Proof (`53161919379`)](#live-virtax-kvm-triple-proof-53161919379)
 8. [Quick Start](#quick-start)
 9. [Complete CLI Reference & Exit Codes](#complete-cli-reference--exit-codes)
 10. [Deterministic Detection Engine & Redaction Pipeline](#deterministic-detection-engine--redaction-pipeline)
@@ -320,7 +320,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the remaining deep-dive diagrams: i
 
 ## Measured Benchmarks & Charts
 
-### Live KVM Findings & Drift Breakdown (Run `53159173782` vs Mock Demo)
+### Live KVM Findings & Drift Breakdown (Run `53161919379` vs Mock Demo)
 
 ```mermaid
 xychart-beta
@@ -333,17 +333,17 @@ xychart-beta
 
 *(First bar: total redacted `PointScan` findings — Proof A: `13`, Proof C: `10`, Mock: `6`. Second bar: total `PointDiff` changes — Proof A: `19`, Proof C: `11`, Mock: `11`. All three recorded **`0` raw canary leaks**.)*
 
-### Live KVM Boot Time vs Total Wall Time (Run `53159173782`)
+### Live KVM Boot Time vs Total Wall Time (Run `53161919379`)
 
 ```mermaid
 xychart-beta
   title "Live Virtax KVM Timing (ms) — Boot vs Total Wall"
   x-axis ["Proof A Base Boot", "Proof A Tgt Boot", "Proof A Wall", "Proof C Base Boot", "Proof C Tgt Boot", "Proof C Wall"]
   y-axis "Milliseconds" 0 --> 3800
-  bar [158, 151, 3306, 834, 865, 3482]
+  bar [193, 201, 3458, 941, 946, 3509]
 ```
 
-*(Proof A clones the Alpine Point directly in ~`155 ms` boot; Proof C boots a clean trusted inspector VM with a secondary attached disk in ~`850 ms` boot — both complete full inspect + diff + cleanup in **under 3.5 seconds**.)*
+*(Proof A clones the Alpine Point directly in ~`197 ms` boot; Proof C boots a clean trusted inspector VM with a secondary attached disk in ~`944 ms` boot — both complete full inspect + diff + cleanup in **~3.5 seconds**.)*
 
 ### Verified Test Suite Breakdown (`265` Passing Tests, `17` Suites)
 
@@ -369,21 +369,20 @@ xychart-beta
 
 ---
 
-## Live Virtax KVM Triple Proof (`53159173782`)
+## Live Virtax KVM Triple Proof (`53161919379`)
 
-[`Virtax Live KVM Proof`](https://github.com/Pranav1632/pointsafe/actions/workflows/virtax-live.yml) installs a real single-node Virtax cluster on a GitHub Actions `ubuntu-26.04` KVM runner and runs **three live proofs** against clean and mutated Alpine 3.21 Points with `0` raw canary leaks across 8 canaries and 5 report formats.
+[`Virtax Live KVM Proof`](https://github.com/Pranav1632/pointsafe/actions/workflows/virtax-live.yml) installs a real single-node Virtax cluster (`ctl-0`, `ingress-0`, `worker-0`) on a GitHub Actions `ubuntu-26.04` KVM runner and runs **three live proofs** against clean and mutated Alpine 3.21 Points with `0` raw canary leaks across all 10 generated report files + logs.
 
-Latest green receipt — run [`53159173782`](https://github.com/Pranav1632/pointsafe/actions/runs/53159173782) (`f05d1f4`, **`1m53s`**, `61 / 61` tests on CI at that commit):
+Latest green receipt — run [`53161919379`](https://github.com/Pranav1632/pointsafe/actions/runs/53161919379) (`2ea70dc`, **`2m3s`**, paired with [`CI #53161919512`](https://github.com/Pranav1632/pointsafe/actions/runs/53161919512): **`265 / 265` pass**, **`17` suites**, **`15s`**). See [`docs/RESULTS.md`](docs/RESULTS.md) for **every exact finding table, host KVM probe, node list, and cross-scan SQLite agent transcript**.
 
 | Proof | Measured live KVM result |
 | --- | --- |
-| **Proof A — Live-clone inspect** (`--include-proc-mem`) | **`3306 ms`** wall (`158 ms` / `151 ms` boot), **`13` findings** (`5` crit, `4` high, `4` med — incl. `id_rsa_v2`, `spring.datasource.password`, `acme_live_...`, `proc-environ`, and RAM-only `awk` `proc-mem`), **`19` drift changes** (incl. `/etc/ps-mode.conf` `644 → 666`, `tcp6 :::9099`, SUID, cron), `0` leaks |
+| **Proof A — Live-clone inspect** (`--include-proc-mem`) | **`3458 ms`** wall (`193 ms` / `201 ms` boot), **`80` candidates**, **`13` findings** (`5` crit, `4` high, `4` med — incl. `id_rsa_v2`, `spring.datasource.password`, `acme_live_...`, `proc-environ`, and RAM-only `awk` `proc-mem`), **`19` drift changes** (incl. `/etc/ps-mode.conf` `644 → 666`, `tcp6 :::9099`, SUID, cron), `disksRemoved=1 disksLeft=0`, `0` leaks |
 | **Proof B — Cross-clone packet isolation** | **`PASS`**: `target (10.64.0.3) -> baseline (10.64.0.2:18081)` **blocked** at real KVM packet layer (`exit=1`) while loopback self-check inside `baseline` passed |
-| **Proof C — Trusted `--offline-disk` inspector VM** | **`3482 ms`** wall (`834 ms` / `865 ms` boot), **`10` disk findings** (`5` crit, `1` high, `4` med), **`0` live `/proc` hits** (untrusted Point never booted), **`11` drift changes — incl. `/etc/hosts` `644 → 666`** *(hidden by guest boot in Proof A!)*, `disksRemoved=2 disksLeft=0`, `0` leaks |
+| **Proof C — Trusted `--offline-disk` inspector VM** | **`3509 ms`** wall (`941 ms` / `946 ms` boot), **`20` candidates**, **`10` disk findings** (`5` crit, `1` high, `4` med), **`0` live `/proc` hits** (untrusted Point never booted), **`11` drift changes — incl. `/etc/hosts` `644 → 666`** *(reset by guest boot in Proof A!)*, `disksRemoved=2 disksLeft=0`, `0` leaks |
 | **Cluster hygiene (all 3 proofs)** | `machines 0 -> 0`, `disks 2 -> 2`, `airgapNets 0 -> 0` — `No machines.`, `No disks.`, `No networks.` |
 | **1,000-case property & fuzz suite** | `600` redaction cases (caught & fixed a real single-quote DB URI leak in `3fb08d2`) + `400` hostile parser cases (`0` leaks, `0` crashes) |
-
-*(Note: After committing the new SQLite agent and 188-test audit suite, push to `main` to re-run `ci.yml` and `virtax-live.yml` against the expanded `265`-test suite.)*
+| **Cross-scan SQLite agent (`live` vs `offline`)** | `0` new, `10` recurring, `2` live-only fingerprints isolated (`84f7c695c4db4f86` RAM-only + `aa3ca580a95eab29` `proc-environ`) |
 
 ---
 
@@ -643,7 +642,9 @@ pointsafe/
 │   └── mcp/server.ts           # Zero-dependency stdio JSON-RPC 2.0 MCP server (8 tools)
 ├── tests/                      # 13 test files, 17 suites, 265 tests (incl. 1,000 fuzz cases)
 ├── fixtures/                   # Mock demo & live Virtax KVM triple-proof runner
-├── docs/screenshots/           # 2x Retina viewer-hub & live-report screenshots
+├── docs/
+│   ├── RESULTS.md              # Real KVM 53161919379 dossier, finding tables & agent transcript
+│   └── screenshots/            # 2x Retina viewer-hub & live-report screenshots
 ├── serve-reports.mjs           # Hardened Boxd report server (CSP, XFO DENY, /api/status)
 ├── selftest.sh                 # 15-min systemd health/API/traversal/test check
 ├── ARCHITECTURE.md             # 9 detailed architecture diagrams + trust boundary table
@@ -667,7 +668,7 @@ Latest local verification on Node.js `v22.13.1`:
   - **`tests/agent.test.ts` (`15` tests):** WAL persistence across close/reopen, secret scrubbing & `textPreview` stripping, SQLi resistance, `LIKE` wildcard escaping, cross-scan fingerprint history, blank session ID fallback, session report switching, pronoun follow-ups, keyless Ollama mock, API key echo scrubbing, and relative `report_path` containment.
   - **`tests/mcp.test.ts` (`5` tests):** All `8` tools, `--root` traversal denial, `--disable-llm` enforcement, spawned `dist/cli.js mcp` stdio JSON-RPC, and multi-call SQLite agent persistence.
 - **Mock demo (`npm run demo:mock`):** PASS — `6` findings, `11` drift changes, `0` leaks.
-- **Live CLI agent smoke test** against real KVM report `live-53151340846`: verified `ingest` → `summarize` → `RAM` (`PSF-009`) → `mark rotating` → `how do I fix it?` (cross-process pronoun resolution with `[status=rotating]`) → `history` in a temporary DB (`0` raw leaks).
+- **Live CLI agent smoke test** against real KVM reports `live-53161919379` (Proof A vs Proof C cross-scan diff: `0` new, `10` recurring, `2` live-only fingerprints; `drift`; `RAM` → `PSF-013`) and `live-53151340846` (`ingest` → `summarize` → `RAM` → `mark rotating` → `how do I fix it?` → `history`; `0` raw leaks). Full tables and transcripts are in [`docs/RESULTS.md`](docs/RESULTS.md).
 
 ---
 

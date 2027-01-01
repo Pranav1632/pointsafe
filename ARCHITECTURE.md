@@ -1,6 +1,6 @@
 # PointSafe Architecture
 
-This document maps every major component and execution flow in **PointSafe** (`06d4bfd`). For quick start, CLI usage, and live proof receipts, see [`README.md`](README.md).
+This document maps every major component and execution flow in **PointSafe** (`2ea70dc`). For quick start, CLI usage, and charts, see [`README.md`](README.md); for exact downloaded KVM outputs and finding tables, see [`docs/RESULTS.md`](docs/RESULTS.md).
 
 ## 1. Component Overview
 
@@ -247,10 +247,10 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  PUSH["git push origin main"] --> CI["GitHub Actions: ci.yml (check, build, 57 tests, mock demo)"]
+  PUSH["git push origin main"] --> CI["GitHub Actions: ci.yml (check, build, 265 tests, mock demo)"]
   PUSH --> KVM["GitHub Actions: virtax-live.yml (real single-node Virtax KVM)"]
-  KVM --> PROOF["Alpine 3.21 clean vs mutated Points (--include-proc-mem)"]
-  PROOF --> ART["Artifacts: live-report.{html,json,md,sarif,txt} + logs"]
+  KVM --> PROOF["Triple Proof: A (live+mem), B (packet isolation), C (--offline-disk)"]
+  PROOF --> ART["Artifacts: live-report.* + offline-report.* + host/vx logs"]
   ART --> BOXD["Boxd VM: weak-frost (serve-reports.mjs)"]
   BOXD --> HDR["Hardened HTTP: CSP, XFO DENY, PP, nosniff, GET/HEAD only"]
   BOXD --> STAT["Live /api/status (guest RAM, load, uptime, proof metrics)"]
@@ -279,7 +279,31 @@ Live-clone mode and `--offline-disk` are complementary: `--offline-disk` removes
 
 ---
 
-## 10. Trust Boundaries & Key Limitations
+## 10. Persistent SQLite Contextual Agent (`src/agent/`)
+
+```mermaid
+flowchart LR
+  IN["Redacted report.json"] --> SAN["validateAndSanitizeReport() + leaf re-sanitize"]
+  SAN --> HASH["SHA-256 idempotent ingest (rpt_12hex)"]
+  HASH --> DB["SQLite WAL (node:sqlite): 6 tables, FK ON, parameterized SQL"]
+  DB --> CMP["Cross-scan diff: new / recurring / resolved fingerprints"]
+  DB --> NOTES["finding_notes: open / rotating / accepted / resolved"]
+  DB --> HIST["sessions + messages (multi-turn citations)"]
+  Q["CLI / MCP question"] --> INT["Deterministic intent router (9 intents + pronoun follow-up)"]
+  CMP --> INT
+  NOTES --> INT
+  HIST --> INT
+  INT --> OPT{"--llm enabled?"}
+  OPT -- No --> OUT["Grounded offline answer + citations"]
+  OPT -- Yes --> LLM["OpenAI / Anthropic (compact JSON) or keyless Ollama (concise draft)"]
+  LLM --> OUT
+```
+
+All `node:sqlite` queries use bound parameters (`?`) with `ESCAPE '\'` for `LIKE` wildcards, zero string interpolation, and strict secret scrubbing before writing to `messages` or returning LLM output.
+
+---
+
+## 11. Trust Boundaries & Key Limitations
 
 | Boundary | Enforcement | Limitation |
 | --- | --- | --- |
@@ -287,4 +311,5 @@ Live-clone mode and `--offline-disk` are complementary: `--offline-disk` removes
 | **Clone-to-clone isolation** | Separate private Virtax network per clone (`<prefix>-<role>-<runId>`) | Proven live in KVM Proof B (`10.64.0.3 -> 10.64.0.2:18081` blocked) |
 | **Air gap** | Reads back `egress === false` from `OciMachine.devices` | In-guest DNS/HTTP probe is best-effort telemetry, not cryptographic proof |
 | **Collector execution** | Live mode (disk + `/proc` + RAM) OR `--offline-disk` trusted VM (`ro,nosuid,nodev,noexec`, `env -i`) | Live mode runs inside untrusted clone; `--offline-disk` reads committed on-disk state only (no live `/proc`) |
+| **Persistent agent memory** | `validateAndSanitizeReport()`, WAL, FK ON, bound SQL, `--disable-llm` | `node:sqlite` emits `ExperimentalWarning` on Node `22.13+`; requires `--experimental-sqlite` on `22.5–22.12` |
 | **Redaction & reports** | Masked previews, SHA-256 fingerprints, zero-CDN HTML, strict CSP, `1,000`-case fuzz suite | Not a CVE scanner, malware detector, or guarantee of full security |
