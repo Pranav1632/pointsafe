@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { connect, type Client, type Machine, type OciMachine, type OciPoint } from "virtax";
 import { control, Failed, type Control } from "virtax/testing";
-import { bootAirGappedClone, cleanupClone, cleanupCloneWithSweep, verifyCloneEgressDisabled } from "../src/virtax/runner.js";
+import {
+  bootAirGappedClone,
+  bootTrustedOfflineInspector,
+  cleanupClone,
+  cleanupCloneWithSweep,
+  OFFLINE_TARGET_MOUNT,
+  verifyCloneEgressDisabled,
+} from "../src/virtax/runner.js";
 import {
   createPerCloneNetwork,
   ensureInspectionNetwork,
@@ -515,6 +522,41 @@ describe("PointSafe Virtax lifecycle hardening (wire-level fake)", () => {
       );
       if (!("arrived" in airVm)) throw new Error("air VM failed");
       assert.equal(verifyCloneEgressDisabled(airVm.arrived as OciMachine), true, "egress: false must report true");
+    } finally {
+      await client.close();
+      await fake.close();
+    }
+  });
+
+  it("boots a separate trusted offline-disk inspector VM without booting the untrusted Point and cleans up all disks", async () => {
+    const fake = await control();
+    const client = await connect({ endpoint: "http://127.0.0.1:1", apiKey: "vxk_fake_test_key" });
+    try {
+      const { point } = await seedPoint(client, "seed-offline-point");
+      const net = await createPerCloneNetwork(client, "ps-offline", "target");
+      const machinesBefore = maps(fake).machines.size;
+      const disksBefore = maps(fake).disks.size;
+
+      const inspector = await bootTrustedOfflineInspector(client, point.id, net.network, {
+        label: "target",
+        inspectorImage: "docker.io/library/alpine:3.21",
+      });
+      assert.equal(inspector.offlineDisk, true);
+      assert.equal(inspector.airGap.egressConfiguredFalse, true);
+      assert.equal(inspector.copiedDiskIds.length, 2, "must track both target copy and inspector boot disk");
+      assert.equal(inspector.machine.labels?.["pointsafe/mode"], "offline-disk");
+
+      const inspectDev = inspector.machine.devices.find((d) => d.kind === "block" && d.name === "inspect-target");
+      assert.ok(inspectDev && inspectDev.kind === "block");
+      assert.equal(inspectDev.mountAt, OFFLINE_TARGET_MOUNT);
+      assert.notEqual(inspectDev.disk, point.disks["boot"], "must attach a COPY, never the frozen source Point disk");
+
+      const cleaned = await cleanupCloneWithSweep(client, inspector);
+      assert.equal(cleaned.machineRemoved, true);
+      assert.deepEqual(cleaned.disksLeft, []);
+      assert.equal(await removeInspectionNetworkIfEmpty(client, net.network), true);
+      assert.equal(maps(fake).machines.size, machinesBefore);
+      assert.equal(maps(fake).disks.size, disksBefore);
     } finally {
       await client.close();
       await fake.close();

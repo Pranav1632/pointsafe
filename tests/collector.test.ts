@@ -197,4 +197,19 @@ describe("collector parser", () => {
     assert.equal(memCand.location, "proc:pid=88(awk|worker)/mem:heap");
     assert.ok(memCand.content.includes(ramSecret));
   });
+
+  it("builds a trusted offline-disk collector script that reads from mount root and warns about skipped live /proc", () => {
+    const offlineScript = buildCollectorScript(DEFAULT_CONFIG, { offlineTargetRoot: "/mnt/pointsafe-target" });
+    assert.ok(offlineScript.includes("TROOT='/mnt/pointsafe-target'"));
+    assert.ok(offlineScript.includes('mount -o remount,ro,nosuid,nodev,noexec "$TROOT"'));
+    assert.ok(offlineScript.includes('PS|MODE|offline-disk'));
+    assert.ok(offlineScript.includes('[ ! -L "$f" ]'));
+    assert.ok(!offlineScript.includes("PS|PROC|"), "offline-disk mode must never emit guest /proc processes");
+    assert.ok(!offlineScript.includes("PS|SECCAND|proc-environ"), "offline-disk mode must never read live environ");
+    assert.ok(!offlineScript.includes("find -P "), "avoid non-BusyBox find -P flag");
+
+    const parsed = parseCollectorOutput("pnt_off", "PS|MODE|offline-disk\nPS|HOST|b64:b2ZmbGluZQ==\nPS|DONE|OK\n");
+    assert.ok(parsed.state.warnings.some((w) => w.includes("Offline-disk mode")));
+    assert.equal(parsed.state.hostname, "offline");
+  });
 });

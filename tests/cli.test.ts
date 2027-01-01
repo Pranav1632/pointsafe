@@ -149,6 +149,17 @@ describe("PointSafe CLI argument parsing and target resolution", () => {
     assert.equal(mcpArgs.command, "mcp");
     assert.equal(mcpArgs.root, "reports");
     assert.equal(mcpArgs.disableLlm, true);
+
+    const offlineArgs = parseArgs([
+      "inspect",
+      "pnt_target",
+      "--baseline",
+      "pnt_base",
+      "--offline-disk",
+      "--inspector-image=docker.io/library/alpine:3.21",
+    ]);
+    assert.equal(offlineArgs.offlineDisk, true);
+    assert.equal(offlineArgs.inspectorImage, "docker.io/library/alpine:3.21");
   });
 
   it("isEntrypoint matches the real module path only and handles Windows/missing paths safely", () => {
