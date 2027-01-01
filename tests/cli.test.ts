@@ -126,6 +126,29 @@ describe("PointSafe CLI argument parsing and target resolution", () => {
       /Unknown command "bogus"/,
     );
     assert.throws(() => resolveInvocation(parseArgs([])), /Unknown command/);
+
+    const explainArgs = parseArgs([
+      "explain",
+      "reports/live-report.json",
+      "--format=markdown",
+      "--llm",
+      "--provider=anthropic",
+      "--model=claude-test",
+      "--base-url=https://proxy.example.com",
+    ]);
+    assert.equal(explainArgs.command, "explain");
+    assert.deepEqual(explainArgs.positionals, ["reports/live-report.json"]);
+    assert.equal(explainArgs.format, "markdown");
+    assert.equal(explainArgs.llm, true);
+    assert.equal(explainArgs.provider, "anthropic");
+    assert.equal(explainArgs.model, "claude-test");
+    assert.equal(explainArgs.baseUrl, "https://proxy.example.com");
+    assert.throws(() => parseArgs(["explain", "r.json", "--provider", "gemini"]), /Invalid --provider/);
+
+    const mcpArgs = parseArgs(["mcp", "--root=reports", "--disable-llm"]);
+    assert.equal(mcpArgs.command, "mcp");
+    assert.equal(mcpArgs.root, "reports");
+    assert.equal(mcpArgs.disableLlm, true);
   });
 
   it("isEntrypoint matches the real module path only and handles Windows/missing paths safely", () => {
