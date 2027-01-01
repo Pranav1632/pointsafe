@@ -107,6 +107,7 @@ jobs:
           node --import tsx fixtures/build-demo-points.ts 2>&1 | tee artifacts/live-proof.log
           "$HOME/.local/bin/vx" machine list | tee artifacts/vx-machines-after.log
           "$HOME/.local/bin/vx" disk list | tee artifacts/vx-disks-after.log
+          "$HOME/.local/bin/vx" network list | tee artifacts/vx-networks-after.log
 
       - name: Diagnostics on failure
         if: failure()
